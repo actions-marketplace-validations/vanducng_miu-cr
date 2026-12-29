@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,11 +123,11 @@ func ValidMinSeverity(s string) bool {
 	return false
 }
 
-// minSeverityFloor keeps only findings whose severity reaches min (a high→low
+// MinSeverityFloor keeps only findings whose severity reaches min (a high→low
 // rank). An empty/"none" min is a no-op (current behavior). An unknown-severity
 // finding (rank past the table) is dropped only when a real floor is set, so a
 // floor never silently posts an ungraded finding inline.
-func minSeverityFloor(findings []engine.Finding, min string) []engine.Finding {
+func MinSeverityFloor(findings []engine.Finding, min string) []engine.Finding {
 	if min == "" || min == "none" {
 		return findings
 	}
@@ -399,6 +400,9 @@ type PostReviewOptions struct {
 	GateClean     bool       // caller-computed !engine.GateFailed(findings, Gate)
 	ReviewedFiles int        // count of files actually reviewed; APPROVE requires >0
 	FilterMode    FilterMode // inline-eligibility filter; empty = diff_context (default)
+	// OpenFindings are every finding still open on the pull request, also those
+	// this run did not repeat. Approval is decided on them.
+	OpenFindings []engine.Finding
 	// MinSeverity is the inline-posting floor: none|info|low|medium|high|critical.
 	// Empty/"none" posts everything (current behavior); a real floor drops
 	// below-threshold findings from INLINE only; they still reach the summary/SARIF.
@@ -478,7 +482,7 @@ func PostReview(ctx stdctx.Context, client Client, info *PRInfo, findings []engi
 		}
 	}
 
-	inHunk := minSeverityFloor(inlineEligible(findings, diffs, opts.FilterMode), opts.MinSeverity)
+	inHunk := MinSeverityFloor(inlineEligible(findings, diffs, opts.FilterMode), opts.MinSeverity)
 
 	toPost := make([]engine.Finding, 0, len(inHunk))
 	for _, f := range inHunk {
@@ -522,7 +526,7 @@ func PostReview(ctx stdctx.Context, client Client, info *PRInfo, findings []engi
 			suggestions++
 		}
 		fp := fingerprint(f)
-		body := rendered + "\n\n" + fpMarker(fp)
+		body := rendered + "\n\n" + threadReplyHint + "\n\n" + fpMarker(fp) + "\n" + botMarker
 		c := &gh.DraftReviewComment{
 			Path: gh.Ptr(f.File),
 			Body: gh.Ptr(body),
@@ -539,7 +543,7 @@ func PostReview(ctx stdctx.Context, client Client, info *PRInfo, findings []engi
 		submitted = append(submitted, PostedFinding{Fingerprint: fp, Path: f.File})
 	}
 
-	event, reason, priorApproval := resolveApproveEvent(ctx, client, info, opts, findings)
+	event, reason, priorApproval := resolveApproveEvent(ctx, client, info, opts, append(slices.Clip(findings), opts.OpenFindings...))
 	result := PostReviewResult{Posted: len(comments), Omitted: omitted, OmittedFindings: omittedFindings, Ranges: ranges, Suggestions: suggestions, Event: event, Reason: reason}
 	if event == "APPROVE" && priorApproval && len(findings) == 0 {
 		summary = ""
@@ -785,10 +789,10 @@ func commentBody(info *PRInfo, f engine.Finding, newFileContent string, opts Pos
 	if t := mdInline(f.Title); t != "" {
 		fmt.Fprintf(&b, "**%s**\n\n", t)
 	}
-	b.WriteString(mdProse(f.Rationale))
+	b.WriteString(linkifyRepoPaths(info, mdProse(f.Rationale), f.File))
 
-	patch := strings.TrimSpace(f.SuggestedPatch)
-	if patch == "" {
+	patch := cleanSuggestedPatch(f.SuggestedPatch)
+	if strings.TrimSpace(patch) == "" {
 		return b.String(), false
 	}
 
@@ -804,6 +808,97 @@ func commentBody(info *PRInfo, f engine.Finding, newFileContent string, opts Pos
 
 	fmt.Fprintf(&b, "\n\n%s\n%s\n%s", fenceFor(patch), patch, fenceFor(patch))
 	return b.String(), false
+}
+
+// repoPathSpan matches one backtick span. linkifyRepoPaths only rewrites spans
+// that are a repo-relative file path.
+var repoPathSpan = regexp.MustCompile("`([^`\n]+)`")
+
+// linkifyRepoPaths turns a backtick-wrapped path into a short blob link when
+// that path is a file on this pull request. Other spans stay as code.
+func linkifyRepoPaths(info *PRInfo, prose, findingFile string) string {
+	if info == nil || info.HTMLBase == "" || info.HeadSHA == "" || prose == "" {
+		return prose
+	}
+	matches := repoPathSpan.FindAllStringIndex(prose, -1)
+	if len(matches) == 0 {
+		return prose
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if (start > 0 && prose[start-1] == '`') || (end < len(prose) && prose[end] == '`') {
+			continue
+		}
+		path, line, ok := repoPathFromSpan(prose[start+1 : end-1])
+		repl := prose[start:end]
+		if ok && knownRepoFile(info, findingFile, path) {
+			if u := blobURL(info, path, line, 0); u != "" {
+				repl = fmt.Sprintf("[`%s`](<%s>)", shortPathLabel(path, line), u)
+			}
+		}
+		b.WriteString(prose[last:start])
+		b.WriteString(repl)
+		last = end
+	}
+	b.WriteString(prose[last:])
+	return b.String()
+}
+
+func knownRepoFile(info *PRInfo, findingFile, path string) bool {
+	if path == "" || strings.Contains(path, "~") {
+		return false
+	}
+	if info != nil && info.LinkFiles != nil {
+		for _, f := range info.LinkFiles {
+			if f == path {
+				return true
+			}
+		}
+		return false
+	}
+	if findingFile != "" && path == findingFile {
+		return true
+	}
+	if info == nil {
+		return false
+	}
+	for _, f := range info.Files {
+		if f == path {
+			return true
+		}
+	}
+	return false
+}
+
+func repoPathFromSpan(inner string) (string, int, bool) {
+	inner = strings.TrimSpace(inner)
+	if inner == "" || strings.ContainsAny(inner, " \t()[]<>~") || strings.Contains(inner, "://") || strings.Contains(inner, "..") {
+		return "", 0, false
+	}
+	path := inner
+	line := 0
+	if i := strings.LastIndex(path, ":"); i > 0 {
+		n, err := strconv.Atoi(path[i+1:])
+		if err == nil && n > 0 {
+			path = path[:i]
+			line = n
+		}
+	}
+	if !strings.Contains(path, "/") || strings.HasPrefix(path, "/") || strings.Contains(path, ":") {
+		return "", 0, false
+	}
+	base := pathBase(path)
+	if base == "" || !strings.Contains(base, ".") {
+		return "", 0, false
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", 0, false
+		}
+	}
+	return path, line, true
 }
 
 // fenceFor grows a code fence past any backtick run in s so an embedded ``` can't
@@ -841,9 +936,11 @@ func ReactEyes(ctx stdctx.Context, client Client, info *PRInfo) error {
 
 // UpsertSummaryComment posts the rendered summary as ONE issue comment, upserted
 // across re-runs: list issue comments, find the lowest-id body carrying
-// ReviewMarker, EditIssueComment it in place; else CreateIssueComment. Editing the
-// lowest-id marked comment is deterministic and dedupes accidental race-created
-// duplicates (later duplicates are ignored, so the system reconverges to one). On a
+// ReviewMarker written by the authenticated user, EditIssueComment it in place;
+// else CreateIssueComment. A copied marker from anyone else is ignored, matching
+// the deferred-approval retry. Editing the lowest-id owned comment is deterministic
+// and dedupes accidental race-created duplicates (later duplicates are ignored, so
+// the system reconverges to one). On a
 // fork-PR 403 under Actions (token lacks comment-write scope) it degrades to
 // fork_fallback (no hard fail), mirroring PostReview's inline 403 path. An empty
 // body is a no-op (UpsertNone). The marker lives on the ISSUE COMMENT here, distinct
@@ -902,32 +999,22 @@ func UpsertSummaryStatus(ctx stdctx.Context, client Client, info *PRInfo, status
 	return UpsertEdited, summaryCommentURL(info, targetID, targetURL), nil
 }
 
+// ExistingSummaryBody is the current summary comment body, or "" when none exists.
+func ExistingSummaryBody(ctx stdctx.Context, client Client, info *PRInfo) (string, error) {
+	_, _, body, err := findSummaryCommentBody(ctx, client, info)
+	return body, err
+}
+
 func findSummaryCommentBody(ctx stdctx.Context, client Client, info *PRInfo) (int64, string, string, error) {
-	targetID := int64(0)
-	targetURL := ""
-	targetBody := ""
-	opts := &gh.IssueListCommentsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
-	for page := 0; page < maxConvPages; page++ {
-		comments, resp, err := client.ListIssueComments(ctx, info.Owner, info.Repo, info.Number, opts)
-		if err != nil {
-			return 0, "", "", mapWriteError("github.upsert_summary_failed", "listing issue comments", err)
-		}
-		for _, c := range comments {
-			if !strings.Contains(c.GetBody(), ReviewMarker) {
-				continue
-			}
-			if id := c.GetID(); id > 0 && (targetID == 0 || id < targetID) {
-				targetID = id
-				targetURL = c.GetHTMLURL()
-				targetBody = c.GetBody()
-			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+	login, err := currentLogin(ctx, client)
+	if err != nil {
+		return 0, "", "", mapWriteError("github.upsert_summary_failed", "resolving comment author", err)
 	}
-	return targetID, targetURL, targetBody, nil
+	id, url, body, err := lowestMarkedComment(ctx, client, info, login)
+	if err != nil {
+		return 0, "", "", mapWriteError("github.upsert_summary_failed", "listing issue comments", err)
+	}
+	return id, url, body, nil
 }
 
 func createSummaryComment(ctx stdctx.Context, client Client, info *PRInfo, body string) (UpsertAction, string, error) {

@@ -64,6 +64,19 @@ type recordClient struct {
 	listCheckRunN     int
 	combinedStatuses  []*gh.RepoStatus
 	combinedStatusErr error
+
+	login    string
+	loginErr error
+}
+
+func (c *recordClient) CurrentLogin(stdctx.Context) (string, error) {
+	if c.loginErr != nil {
+		return "", c.loginErr
+	}
+	if c.login != "" {
+		return c.login, nil
+	}
+	return "reviewer", nil
 }
 
 func (c *recordClient) GetPR(stdctx.Context, string, string, int) (*gh.PullRequest, error) {
@@ -139,7 +152,11 @@ func (c *recordClient) CreateIssueComment(_ stdctx.Context, _, _ string, _ int, 
 		return nil, c.createIssueErr
 	}
 	c.issueIDSeq++
-	stored := &gh.IssueComment{ID: gh.Ptr(c.issueIDSeq), Body: gh.Ptr(com.GetBody())}
+	login := c.login
+	if login == "" {
+		login = "reviewer"
+	}
+	stored := &gh.IssueComment{ID: gh.Ptr(c.issueIDSeq), Body: gh.Ptr(com.GetBody()), User: &gh.User{Login: gh.Ptr(login)}}
 	c.issueStore = append(c.issueStore, stored)
 	return stored, nil
 }
@@ -329,14 +346,14 @@ func TestMinSeverityFloor(t *testing.T) {
 		{File: "p.go", Line: 5, Severity: ""}, // ungraded
 	}
 	// Empty/"none" is a no-op.
-	if got := minSeverityFloor(findings, ""); len(got) != 5 {
+	if got := MinSeverityFloor(findings, ""); len(got) != 5 {
 		t.Fatalf("empty floor must keep all, got %d", len(got))
 	}
-	if got := minSeverityFloor(findings, "none"); len(got) != 5 {
+	if got := MinSeverityFloor(findings, "none"); len(got) != 5 {
 		t.Fatalf("none floor must keep all, got %d", len(got))
 	}
 	// high floor keeps high+critical only (info/low/ungraded dropped).
-	got := minSeverityFloor(findings, "high")
+	got := MinSeverityFloor(findings, "high")
 	if len(got) != 2 {
 		t.Fatalf("high floor: want 2 kept, got %d: %+v", len(got), got)
 	}
@@ -622,6 +639,61 @@ func TestCommentBodyRationaleInlineCodeSafeWithPatch(t *testing.T) {
 	}
 }
 
+func TestCommentBodySuggestionPreservesRebasedPythonIndentation(t *testing.T) {
+	f := engine.Finding{
+		Line:           5,
+		EndLine:        7,
+		Severity:       "high",
+		Category:       "bug",
+		Rationale:      "keep the nested expression aligned",
+		QuotedCode:     "result = (\n\"this unchanged synthetic value stays on one line\"\n)",
+		SuggestedPatch: "result = holder(\n    \"this unchanged synthetic value stays on one line\"\n)",
+	}
+	content := "def build(items):\n    if items:\n        for item in items:\n            with holder():\n                result = (\n                    \"this unchanged synthetic value stays on one line\"\n                )"
+	body, native := commentBody(nil, f, content, PostReviewOptions{Suggest: true}, true)
+	if !native {
+		t.Fatalf("clean nested replacement must emit a native suggestion:\n%s", body)
+	}
+	want := "```suggestion\n                result = holder(\n                    \"this unchanged synthetic value stays on one line\"\n                )\n```"
+	if !strings.Contains(body, want) {
+		t.Fatalf("suggestion fence lost rebased indentation:\n%s", body)
+	}
+}
+
+func TestCommentBodyHintPreservesLeadingIndentation(t *testing.T) {
+	f := engine.Finding{
+		Severity:       "low",
+		Category:       "bug",
+		Rationale:      "show the replacement",
+		SuggestedPatch: "    replacement()  ",
+	}
+	body, native := commentBody(nil, f, "", PostReviewOptions{}, false)
+	if native {
+		t.Fatal("plain patch hint must not be native")
+	}
+	if !strings.Contains(body, "```\n    replacement()\n```") {
+		t.Fatalf("plain patch fence lost leading indentation or kept trailing whitespace:\n%s", body)
+	}
+}
+
+func TestCommentBodyIndentMismatchDegradesToHint(t *testing.T) {
+	f := engine.Finding{
+		Line:           2,
+		Severity:       "high",
+		Category:       "bug",
+		Rationale:      "replace the calls",
+		QuotedCode:     "original()",
+		SuggestedPatch: "        fixed()\n  finish()",
+	}
+	body, native := commentBody(nil, f, "def run():\n    original()", PostReviewOptions{Suggest: true}, false)
+	if native || strings.Contains(body, "```suggestion") {
+		t.Fatalf("unsafe indentation rebase must degrade to a plain hint:\n%s", body)
+	}
+	if !strings.Contains(body, "```\n        fixed()\n  finish()\n```") {
+		t.Fatalf("plain hint must retain the model patch:\n%s", body)
+	}
+}
+
 // commentBody leads with the bold title when present; absent, the body is
 // byte-for-byte today's body; an untrusted title is mdInline-escaped (no breakout).
 func TestCommentBodyTitle(t *testing.T) {
@@ -665,6 +737,48 @@ func TestCommentBodyRationaleEscaped(t *testing.T) {
 		if strings.Contains(body, bad) {
 			t.Errorf("rationale breakout %q not escaped in body:\n%s", bad, body)
 		}
+	}
+}
+
+func TestCommentBodyLinksCitedFile(t *testing.T) {
+	info := &PRInfo{
+		HTMLBase:  "https://github.com/acme/app",
+		HeadSHA:   strings.Repeat("a", 40),
+		Files:     []string{"pkg/report.sql", "old/gone.sql"},
+		LinkFiles: []string{"pkg/report.sql"},
+	}
+	f := engine.Finding{
+		Severity:  "low",
+		Category:  "bug",
+		Title:     "Filter misses the child rows",
+		Rationale: "The filter on `env_tag` does not cover `pkg/report.sql`.\n\nSee `pkg/report.sql:12`. `old/gone.sql`, `~/.config/miu/cr/config.toml`, and `home/deploy/app.toml` stay plain.",
+	}
+	body, _ := commentBody(info, f, "", PostReviewOptions{}, false)
+	if !strings.Contains(body, "**Filter misses the child rows**") {
+		t.Fatalf("title missing:\n%s", body)
+	}
+	if !strings.Contains(body, "`env_tag`") || strings.Contains(body, "[`env_tag`]") {
+		t.Fatalf("identifier must stay plain code:\n%s", body)
+	}
+	want := "[`report.sql`](<https://github.com/acme/app/blob/" + info.HeadSHA + "/pkg/report.sql>)"
+	wantLine := "[`report.sql:12`](<https://github.com/acme/app/blob/" + info.HeadSHA + "/pkg/report.sql#L12>)"
+	if !strings.Contains(body, want) || !strings.Contains(body, wantLine) {
+		t.Fatalf("file links missing:\n%s", body)
+	}
+	if strings.Contains(body, "`pkg/report.sql`") {
+		t.Fatalf("raw path remained:\n%s", body)
+	}
+	if strings.Contains(body, "[`config.toml`]") || strings.Contains(body, "[`app.toml`]") || strings.Contains(body, "[`gone.sql`]") {
+		t.Fatalf("path outside the live pull request files must stay plain:\n%s", body)
+	}
+	doubled := f
+	doubled.Rationale = "Covered in ``pkg/report.sql``."
+	dbl, _ := commentBody(info, doubled, "", PostReviewOptions{}, false)
+	if strings.Contains(dbl, "](<https://") {
+		t.Fatalf("double-backtick path must stay code, not a broken link:\n%s", dbl)
+	}
+	if !strings.Contains(dbl, "``pkg/report.sql``") {
+		t.Fatalf("double-backtick path was rewritten:\n%s", dbl)
 	}
 }
 

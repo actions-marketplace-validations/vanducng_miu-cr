@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
@@ -31,14 +32,19 @@ type PRInfo struct {
 	BaseSHA    string
 	BaseBranch string
 	IsFork     bool
+	// AuthorLogin is the PR author's GitHub login, used to mention them when open
+	// findings need a response. Empty when the API omits the user.
+	AuthorLogin string
 	// AuthorAssociation is the PR author's repo relationship (OWNER, MEMBER,
 	// COLLABORATOR, CONTRIBUTOR, NONE, FIRST_TIME_CONTRIBUTOR, FIRST_TIMER); the
 	// approve resolver treats the untrusted set as a hard block.
 	AuthorAssociation string
 	Files             []string
-	ChangedFiles      int
-	Additions         int64
-	Deletions         int64
+	// LinkFiles are paths that still exist at head. Removed pull request files stay out.
+	LinkFiles    []string
+	ChangedFiles int
+	Additions    int64
+	Deletions    int64
 	// HTMLBase is the BASE repo's HTML URL (e.g. https://github.com/owner/repo),
 	// used to build repo-relative blob permalinks. Never contains a token.
 	HTMLBase string
@@ -50,12 +56,27 @@ type PRInfo struct {
 	// comment (the storeless source of truth). nil on the first review. The wire
 	// layer merges this run's findings into it (MergeLedger) before rendering.
 	PriorLedger []LedgerEntry
+	// LedgerTrusted is set when PriorLedger came from the authenticated user's
+	// summary. A tokenless read can see another author's comment, which must not
+	// decide the process exit.
+	LedgerTrusted bool
 	// PriorSummaryHeadSHA is the commit shown in the existing miucr summary.
 	PriorSummaryHeadSHA string
 	// PriorPublishedHeadSHA is set only after a prior publish reached its final step.
 	PriorPublishedHeadSHA string
 	// PriorPublishedKey is the review-shape hash attached to the completed publish.
 	PriorPublishedKey string
+	// StablePaths, when non-nil, are files the commits since the last review left
+	// unchanged. Open findings there stay open when a later run omits them.
+	// Nil keeps the legacy rule that absence in a still-diffed file resolves.
+	StablePaths map[string]bool
+	// StableFPs, when non-nil, are prior fingerprints whose line the follow-up
+	// commits did not delete. Those rows stay open when a later run omits them.
+	// Nil keeps the StablePaths rule. An empty map preserves nothing.
+	StableFPs map[string]bool
+	// StableLines is the new path and line of a shifted StableFPs anchor. The
+	// preserved row stores them so the next review compares that anchor.
+	StableLines map[string]AnchorShift
 }
 
 // blobURL builds a repo-relative blob permalink at info.HeadSHA for path/line.
@@ -104,8 +125,10 @@ func FetchPR(ctx stdctx.Context, client Client, ref PRRef) (*PRInfo, error) {
 		BaseSHA:           pr.Base.GetSHA(),
 		BaseBranch:        pr.Base.GetRef(),
 		IsFork:            isFork(ref, pr),
+		AuthorLogin:       pr.GetUser().GetLogin(),
 		AuthorAssociation: pr.GetAuthorAssociation(),
 		HTMLBase:          pr.GetBase().GetRepo().GetHTMLURL(),
+		LinkFiles:         []string{},
 	}
 
 	opts := &gh.ListOptions{PerPage: 100}
@@ -117,6 +140,9 @@ func FetchPR(ctx stdctx.Context, client Client, ref PRRef) (*PRInfo, error) {
 		for _, f := range files {
 			if name := f.GetFilename(); name != "" {
 				info.Files = append(info.Files, name)
+				if f.GetStatus() != "removed" {
+					info.LinkFiles = append(info.LinkFiles, name)
+				}
 				info.ChangedFiles++
 				info.Additions += int64(f.GetAdditions())
 				info.Deletions += int64(f.GetDeletions())
@@ -129,7 +155,13 @@ func FetchPR(ctx stdctx.Context, client Client, ref PRRef) (*PRInfo, error) {
 	}
 	// One read of the prior summary comment seeds BOTH the storeless runs counter
 	// and the finding ledger (both live in the same lowest-id marked comment).
-	priorBody := lowestMarkedCommentBody(ctx, client, info)
+	priorBody, trusted, readErr := readSummaryBody(ctx, client, info)
+	if readErr != nil {
+		os.Stderr.WriteString(config.RedactString("miucr: summary read failed: "+readErr.Error()) + "\n")
+		priorBody = ""
+		trusted = false
+	}
+	info.LedgerTrusted = trusted
 	info.ReviewCount = parseRunsCount(priorBody) + 1 // include this in-flight run; first review = 1
 	info.PriorLedger = ParseLedger(priorBody)
 	info.PriorSummaryHeadSHA = parseReviewedCommit(priorBody)
@@ -138,36 +170,104 @@ func FetchPR(ctx stdctx.Context, client Client, ref PRRef) (*PRInfo, error) {
 	return info, nil
 }
 
-// lowestMarkedCommentBody returns the body of the lowest-id miucr summary issue
-// comment (the upsert's edit target — the authoritative copy when accidental
-// duplicates exist), or "" when none / on any list error. Best-effort: a fetch
-// failure never blocks the review. Storeless: both the runs counter and the
-// finding ledger live in this body.
+// lowestMarkedCommentBody returns the body of the lowest-id summary comment
+// written by the authenticated user. A token-less client (401) reads the lowest
+// marker of any author, because that dry-run cannot post. Any other login failure
+// returns "" so a copied marker cannot seed the runs counter, ledger, or publish key.
 func lowestMarkedCommentBody(ctx stdctx.Context, client Client, info *PRInfo) string {
-	opts := &gh.IssueListCommentsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
-	lowestID := int64(0)
-	body := ""
-	for page := 0; page < maxConvPages; page++ {
-		comments, resp, err := client.ListIssueComments(ctx, info.Owner, info.Repo, info.Number, opts)
-		if err != nil {
-			return ""
-		}
-		for _, c := range comments {
-			b := c.GetBody()
-			if !strings.Contains(b, ReviewMarker) {
-				continue
-			}
-			if id := c.GetID(); lowestID == 0 || id < lowestID {
-				lowestID = id
-				body = b
-			}
-		}
-		if resp == nil || resp.NextPage == 0 {
-			break
-		}
-		opts.Page = resp.NextPage
+	body, _, err := readSummaryBody(ctx, client, info)
+	if err != nil {
+		os.Stderr.WriteString(config.RedactString("miucr: summary read failed: "+err.Error()) + "\n")
+		return ""
 	}
 	return body
+}
+
+func readSummaryBody(ctx stdctx.Context, client Client, info *PRInfo) (string, bool, error) {
+	login, err := currentLogin(ctx, client)
+	if err != nil {
+		if !githubUnauthorized(err) {
+			return "", false, err
+		}
+		_, _, body, err := scanMarkedComments(ctx, client, info, "")
+		return body, false, err
+	}
+	_, _, body, err := lowestMarkedComment(ctx, client, info, login)
+	return body, err == nil, err
+}
+
+// ReloadPriorLedger re-reads the summary ledger immediately before a publish
+// writes it back, so a reply accepted during the review is not reverted.
+// A read error is returned so the publish does not overwrite a newer ledger
+// with the copy captured when the review started.
+func ReloadPriorLedger(ctx stdctx.Context, client Client, info *PRInfo) error {
+	if info == nil {
+		return nil
+	}
+	body, trusted, err := readSummaryBody(ctx, client, info)
+	if err != nil {
+		return mapWriteError("github.summary_read_failed", "reloading summary ledger", err)
+	}
+	info.LedgerTrusted = trusted
+	if !trusted || body == "" {
+		return nil
+	}
+	applyReloadedSummary(info, body)
+	return nil
+}
+
+// applyReloadedSummary updates the ledger. A different reviewed commit clears stable maps built from the previous SHA.
+func applyReloadedSummary(info *PRInfo, body string) {
+	if info == nil {
+		return
+	}
+	prev := priorKnownSHA(info)
+	if led := ParseLedger(body); led != nil {
+		info.PriorLedger = led
+	}
+	if sha := parsePublishedCommit(body); sha != "" {
+		info.PriorPublishedHeadSHA = sha
+	}
+	if sha := parseReviewedCommit(body); sha != "" {
+		info.PriorSummaryHeadSHA = sha
+	}
+	next := priorKnownSHA(info)
+	if prev == "" || next == "" || commitSHANames(prev, next) {
+		return
+	}
+	info.StableFPs = nil
+	info.StableLines = nil
+	info.StablePaths = nil
+	slog.Info("review: stable scope cleared",
+		"repo", info.Owner+"/"+info.Repo, "pr", info.Number,
+		"head_sha", shortRef(info.HeadSHA), "prior_sha", shortRef(prev), "next_sha", shortRef(next),
+		"reason_code", "stable_scope_stale")
+}
+
+func priorKnownSHA(info *PRInfo) string {
+	if info == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(info.PriorPublishedHeadSHA); s != "" {
+		return s
+	}
+	return strings.TrimSpace(info.PriorSummaryHeadSHA)
+}
+
+func commitSHANames(prior, head string) bool {
+	prior = strings.ToLower(strings.TrimSpace(prior))
+	head = strings.ToLower(strings.TrimSpace(head))
+	if len(prior) < 7 || len(head) < 7 {
+		return false
+	}
+	return strings.HasPrefix(head, prior) || strings.HasPrefix(prior, head)
+}
+
+func shortRef(s string) string {
+	if len(s) <= 7 {
+		return s
+	}
+	return s[:7]
 }
 
 // priorRunsCount reads the runs token from the lowest-id miucr summary issue
@@ -262,6 +362,14 @@ func capConversation(s string) string {
 // any list error. The summary moved out of the review body to a single upserted
 // issue comment, so --conversation scans issue comments here to surface it.
 func fetchPriorSummaries(ctx stdctx.Context, client Client, info *PRInfo) string {
+	login, err := currentLogin(ctx, client)
+	if err != nil {
+		if !githubUnauthorized(err) {
+			os.Stderr.WriteString(config.RedactString("miucr: conversation fetch (summary author) skipped: "+err.Error()) + "\n")
+			return ""
+		}
+		login = ""
+	}
 	var b strings.Builder
 	opts := &gh.IssueListCommentsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
 	for page := 0; page < maxConvPages; page++ {
@@ -272,15 +380,19 @@ func fetchPriorSummaries(ctx stdctx.Context, client Client, info *PRInfo) string
 		}
 		for _, c := range comments {
 			body := strings.TrimSpace(c.GetBody())
-			if body != "" && strings.Contains(body, ReviewMarker) {
-				// Strip the hidden ledger marker: its base64 payload is meaningless to
-				// the model and (near the entry cap) is multi-KB, which would displace
-				// real conversation prose within the shared maxConversationBytes budget.
-				body = strings.TrimSpace(ledgerMarkerRe.ReplaceAllString(body, ""))
-				b.WriteString("- ")
-				b.WriteString(body)
-				b.WriteString("\n")
+			if body == "" || !strings.Contains(body, ReviewMarker) {
+				continue
 			}
+			if login != "" && !strings.EqualFold(c.GetUser().GetLogin(), login) {
+				continue
+			}
+			// Strip the hidden ledger marker: its base64 payload is meaningless to
+			// the model and (near the entry cap) is multi-KB, which would displace
+			// real conversation prose within the shared maxConversationBytes budget.
+			body = strings.TrimSpace(ledgerMarkerRe.ReplaceAllString(body, ""))
+			b.WriteString("- ")
+			b.WriteString(body)
+			b.WriteString("\n")
 		}
 		if resp == nil || resp.NextPage == 0 {
 			break

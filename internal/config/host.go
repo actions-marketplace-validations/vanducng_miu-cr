@@ -89,6 +89,7 @@ type HostRuntime struct {
 	WorkspaceStrategy string        `yaml:"workspace_strategy" json:"workspace_strategy,omitempty"`
 	Retention         HostRetention `yaml:"retention" json:"retention,omitempty"`
 	Review            HostReview    `yaml:"review" json:"review,omitempty"`
+	Console           HostConsole   `yaml:"console" json:"console,omitempty"`
 }
 
 type HostRetention struct {
@@ -99,6 +100,7 @@ type HostRetention struct {
 	MaxWorkspaces      int    `yaml:"max_workspaces" json:"max_workspaces,omitempty"`
 	MinFreeSpace       string `yaml:"min_free_space" json:"min_free_space,omitempty"`
 	DBTTL              string `yaml:"db_ttl" json:"db_ttl,omitempty"`
+	ConsoleAuditTTL    string `yaml:"console_audit_ttl" json:"console_audit_ttl,omitempty"`
 }
 
 type HostReview struct {
@@ -111,6 +113,7 @@ type HostReview struct {
 	PromptFormat   string      `yaml:"prompt_format" json:"prompt_format,omitempty"`
 	Timeout        string      `yaml:"timeout" json:"timeout,omitempty"`
 	StalledTimeout string      `yaml:"stalled_timeout" json:"stalled_timeout,omitempty"`
+	CallTimeout    string      `yaml:"call_timeout" json:"call_timeout,omitempty"`
 	// Debounce delays a review until the PR head has been stable for this long, so a
 	// burst of pushes coalesces into one review on the settled head instead of each
 	// push superseding the prior in-flight review. Empty/0 = off (review immediately).
@@ -178,6 +181,7 @@ type HostRepo struct {
 	GitURL        string     `yaml:"git_url" json:"git_url"`
 	DefaultBranch string     `yaml:"default_branch" json:"default_branch,omitempty"`
 	GithubAccount string     `yaml:"github_account" json:"github_account,omitempty"`
+	Provider      string     `yaml:"provider" json:"provider,omitempty"`
 	Enabled       *bool      `yaml:"enabled" json:"enabled,omitempty"`
 	Poll          *bool      `yaml:"poll" json:"poll,omitempty"`
 	Agent         HostAgent  `yaml:"agent" json:"agent,omitempty"`
@@ -248,11 +252,17 @@ func ValidateHost(cfg HostConfig, path string) error {
 	if err := validateRetention(path, cfg.Host.Retention); err != nil {
 		return err
 	}
+	if err := validateConsole(path, cfg); err != nil {
+		return err
+	}
 	if err := validatePoll(path, cfg.Host); err != nil {
 		return err
 	}
 	if err := validateHostProviders(path, cfg.Providers); err != nil {
 		return err
+	}
+	if name := strings.TrimSpace(cfg.DefaultProvider); name != "" && !hostProviderDefined(cfg, name) {
+		return invalidHost(path, "default_provider", name, "a provider under providers or a built-in (anthropic|openai)")
 	}
 	if err := validateGithubAccounts(path, cfg.Github); err != nil {
 		return err
@@ -277,8 +287,44 @@ func validateHostProviders(path string, providers map[string]HostProvider) error
 		if field, value, want := quotaProblem(provider.Quota); field != "" {
 			return invalidHost(path, "providers."+name+"."+field, value, want)
 		}
+		if err := validateHostProviderAuth(path, name, provider); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// validateHostProviderAuth mirrors the auth modes agent.Resolve accepts per kind.
+func validateHostProviderAuth(path, name string, provider HostProvider) error {
+	field := "providers." + name + ".auth"
+	auth := strings.ToLower(strings.TrimSpace(provider.Auth))
+	switch provider.Kind {
+	case KindOpenAI:
+		switch auth {
+		case "", "api_key", "apikey", "key":
+		case "oauth":
+			if strings.TrimSpace(provider.AuthEnv) != "" || len(provider.AuthCommand) > 0 {
+				return invalidHost(path, field, provider.Auth, "no auth_env or auth_command with oauth (the credential comes from miucr login)")
+			}
+		default:
+			return invalidHost(path, field, provider.Auth, "oauth|api_key for kind openai")
+		}
+	case KindAnthropic, "":
+		switch auth {
+		case "", "api_key", "bearer":
+		default:
+			return invalidHost(path, field, provider.Auth, "api_key|bearer for kind anthropic")
+		}
+	}
+	return nil
+}
+
+func hostProviderDefined(cfg HostConfig, name string) bool {
+	if _, ok := cfg.Providers[name]; ok {
+		return true
+	}
+	_, ok := Defaults().Providers[name]
+	return ok
 }
 
 func normalizeHost(cfg *HostConfig) {
@@ -377,6 +423,9 @@ func validateHostRepos(path string, cfg HostConfig) error {
 		if _, ok := cfg.Github.Accounts[account]; !ok {
 			return invalidHost(path, prefix+".github_account", account, "a configured account")
 		}
+		if provider := strings.TrimSpace(repo.Provider); provider != "" && !hostProviderDefined(cfg, provider) {
+			return invalidHost(path, prefix+".provider", provider, "a provider under providers or a built-in (anthropic|openai) for repo "+repo.Name)
+		}
 		if err := validateGitURL(path, prefix+".git_url", repo.GitURL, owner, name); err != nil {
 			return err
 		}
@@ -463,6 +512,12 @@ func validateHostReview(path, field string, r HostReview) error {
 		d, err := time.ParseDuration(r.StalledTimeout)
 		if err != nil || d < 0 {
 			return invalidHost(path, field+".stalled_timeout", r.StalledTimeout, "a non-negative Go duration like 0s, 180s, or 5m")
+		}
+	}
+	if r.CallTimeout != "" {
+		d, err := time.ParseDuration(r.CallTimeout)
+		if err != nil || d < 0 {
+			return invalidHost(path, field+".call_timeout", r.CallTimeout, "a non-negative Go duration like 0s, 10m, or 25m")
 		}
 	}
 	if r.Debounce != "" {
@@ -608,6 +663,9 @@ func validateHostSubagents(path, field string, s ReviewSubagents) error {
 	if s.MinContextBytes < 0 {
 		return invalidHost(path, field+".min_context_bytes", strconv.Itoa(s.MinContextBytes), ">= 0")
 	}
+	if s.MaxBatchBytes < 0 {
+		return invalidHost(path, field+".max_batch_bytes", strconv.Itoa(s.MaxBatchBytes), ">= 0")
+	}
 	if len(s.Agents) > 8 {
 		return invalidHost(path, field+".agents", strconv.Itoa(len(s.Agents)), "at most 8 agents")
 	}
@@ -688,6 +746,7 @@ func validateRetention(path string, r HostRetention) error {
 		"workspace_ttl":        r.WorkspaceTTL,
 		"closed_workspace_ttl": r.ClosedWorkspaceTTL,
 		"db_ttl":               r.DBTTL,
+		"console_audit_ttl":    r.ConsoleAuditTTL,
 	} {
 		if value == "" {
 			continue

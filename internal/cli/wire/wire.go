@@ -89,10 +89,12 @@ func init() {
 	engine.SetCleanReplacement(mgithub.ClassifyReplacement)
 	cli.SetReviewer(engineReviewer{})
 	cli.SetPRReviewer(prReviewer{})
+	cli.SetServeThreadReply(handleServeThreadReply)
 	cli.SetMCPServer(mcpServerImpl{})
 	cli.SetReviewStoreFactory(openReviewStore)
 	cli.SetHostStoreFactory(openHostStore)
 	cli.SetHistoryStoreFactory(openHistoryStoreForCmd)
+	cli.SetOAuthStoreFactory(openOAuthStore)
 }
 
 // openHistoryStoreForCmd opens the configured backend store for the `history`
@@ -145,17 +147,22 @@ func openHostStore(ctx stdctx.Context, cfg config.HostConfig) (store.HostStore, 
 	return s, func() { _ = s.Close() }, nil
 }
 
-// oauthResolver bridges the cli OAuth provider registry + the FS-backed oauth
-// package into the agent's resolver hook, keeping the engine/agent resolution
-// free of any direct filesystem read. The default OAuth provider is openai (the
-// only registered one). Returns nil when no provider is registered.
+// oauthResolver bridges the cli OAuth provider registry + the configured
+// OAuthStore (oauth.json or Postgres) into the agent's resolver hook, keeping the
+// engine/agent resolution free of any direct storage read. The default OAuth
+// provider is openai (the only registered one). Returns nil when no provider is
+// registered.
 func oauthResolver() func(stdctx.Context) (agent.OAuthCredential, bool, error) {
 	meta, ok := cli.OAuthBackend("openai")
 	if !ok {
 		return nil
 	}
 	return func(ctx stdctx.Context) (agent.OAuthCredential, bool, error) {
-		res, ok, err := oauth.Credential(ctx, oauth.Meta{
+		st, err := openOAuthStore(ctx)
+		if err != nil {
+			return agent.OAuthCredential{}, false, err
+		}
+		res, ok, err := oauth.Credential(ctx, st, oauth.Meta{
 			Provider:       meta.Provider,
 			TokenURL:       meta.TokenURL,
 			ClientID:       meta.ClientID,
@@ -416,7 +423,9 @@ func (prReviewer) ReviewPR(ctx stdctx.Context, req cli.PRReviewRequest) (cli.Rev
 		APIKey:        req.APIKey,
 		BaseURL:       req.BaseURL,
 		AuthToken:     req.AuthToken,
+		Auth:          req.Auth,
 		Model:         req.Model,
+		CallTimeout:   req.CallTimeout,
 		OAuthResolver: oauthResolver(),
 	})
 	if err != nil {
@@ -504,6 +513,7 @@ func (prReviewer) ReviewPR(ctx stdctx.Context, req cli.PRReviewRequest) (cli.Rev
 		Provider:        string(creds.Kind),
 		Model:           creds.Model,
 		Quota:           gate,
+		ChangedSince:    followUpDelta(ctx, runner, dir, info, hist, req),
 		Owner:           info.Owner,
 		Repo:            info.Repo,
 		Number:          info.Number,
@@ -537,6 +547,20 @@ func (prReviewer) ReviewPR(ctx stdctx.Context, req cli.PRReviewRequest) (cli.Rev
 		return cli.ReviewOutcome{}, err
 	}
 	pruneHistory(ctx, hist, cfg)
+	res.Findings, info.StablePaths = applyStableScope(ctx, runner, dir, info, res.Findings, &res.Stats)
+	if info.StablePaths != nil {
+		syncFilteredReview(ctx, hist, res.ID, res.Findings, res.Stats)
+	}
+	if ledgerDiffNeeded(info, publishDiffsCaptured) {
+		if ds, derr := mgithub.DiffsForPR(ctx, runner, dir, info.BaseSHA, info.HeadSHA); derr != nil {
+			slog.Warn("review: stable-scope diff snapshot failed",
+				"repo", info.Owner+"/"+info.Repo, "pr", info.Number, "head_sha", shortSHA(info.HeadSHA),
+				"reason_code", "diff_unavailable", "error", config.RedactString(derr.Error()))
+		} else {
+			publishDiffs = ds
+			publishDiffsCaptured = true
+		}
+	}
 
 	prResult := &cli.PRResult{
 		Owner:         info.Owner,
@@ -571,6 +595,7 @@ func (prReviewer) ReviewPR(ctx stdctx.Context, req cli.PRReviewRequest) (cli.Rev
 		prResult.PatchesRepaired = patchRepairedCount(res.Stats)
 	}
 
+	noteLedgerGate(prResult, info, res.Findings, publishDiffs, req.Gate)
 	return cli.ReviewOutcome{
 		Findings: toCLIFindings(res.Findings),
 		Stats:    res.Stats,
@@ -828,9 +853,6 @@ func approvalReuseOK(ctx stdctx.Context, client mgithub.Client, info *mgithub.PR
 }
 
 func priorReviewShape(info *mgithub.PRInfo, rec store.ReviewRecord, haveRec bool, gate string) (findings []engine.Finding, reviewedFiles int, gateClean bool) {
-	if haveRec {
-		return rec.Findings, reviewedFilesFromStats(rec.Stats), !engine.GateFailed(rec.Findings, gate) && !engine.SubagentsDegraded(rec.Stats)
-	}
 	for _, e := range info.PriorLedger {
 		if e.Status != "open" && e.Status != "reopened" {
 			continue
@@ -840,6 +862,10 @@ func priorReviewShape(info *mgithub.PRInfo, rec store.ReviewRecord, haveRec bool
 			severity = "critical"
 		}
 		findings = append(findings, engine.Finding{Severity: severity})
+	}
+	if haveRec {
+		findings = append(findings, rec.Findings...)
+		return findings, reviewedFilesFromStats(rec.Stats), !engine.GateFailed(findings, gate) && !engine.SubagentsDegraded(rec.Stats)
 	}
 	return findings, len(info.Files), !engine.GateFailed(findings, gate)
 }
@@ -890,6 +916,15 @@ func publishReview(ctx stdctx.Context, client mgithub.Client, runner *gitcmd.Run
 	return publishReviewWithDiffs(ctx, client, info, res, prResult, req, prStore, ew, categoryURLs, ruleCites, publishKey, diffs)
 }
 
+func noteLedgerGate(prResult *cli.PRResult, info *mgithub.PRInfo, findings []engine.Finding, diffs []diff.Diff, gate string) {
+	if prResult == nil || prResult.BlockingGateKnown || info == nil || !info.LedgerTrusted {
+		return
+	}
+	ledger := mgithub.MergeReviewLedger(info, findings, diffs, time.Now())
+	prResult.BlockingGateKnown = true
+	prResult.BlockingGateFailed = engine.GateFailed(mgithub.GateFindings(findings, ledger), gate)
+}
+
 func publishDiffSnapshot(ctx stdctx.Context, runner *gitcmd.Runner, dir string, info *mgithub.PRInfo, captured bool, diffs []diff.Diff) ([]diff.Diff, error) {
 	if captured {
 		return diffs, nil
@@ -901,6 +936,18 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 	if req.Mode == "checks" {
 		return publishChecks(ctx, client, info, res, diffs, prResult, req, ew)
 	}
+	key := fmt.Sprintf("%s/%s#%d", info.Owner, info.Repo, info.Number)
+	return serve.WithPRFlight(key, func() error {
+		if err := retryTransient(ctx, maxGitHubAttempts, func() error {
+			return mgithub.ReloadPriorLedger(ctx, client, info)
+		}); err != nil {
+			return err
+		}
+		return publishReviewLocked(ctx, client, info, res, prResult, req, prStore, ew, categoryURLs, ruleCites, publishKey, diffs)
+	})
+}
+
+func publishReviewLocked(ctx stdctx.Context, client mgithub.Client, info *mgithub.PRInfo, res engine.ReviewResult, prResult *cli.PRResult, req cli.PRReviewRequest, prStore store.PRThreadStore, ew embedWriter, categoryURLs map[string]string, ruleCites map[string]mgithub.RuleCitation, publishKey string, diffs []diff.Diff) error {
 	var existing map[string]string
 	err := retryTransient(ctx, maxGitHubAttempts, func() error {
 		var e error
@@ -950,12 +997,22 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 		}
 	}
 
+	now := time.Now()
+	ledger := mgithub.MergeReviewLedger(info, publishFindings, diffs, now)
+	blocking := mgithub.BlockingFindings(publishFindings, ledger)
+	gateFindings := mgithub.GateFindings(publishFindings, ledger)
+	if prResult != nil {
+		prResult.BlockingGateKnown = true
+		prResult.BlockingGateFailed = engine.GateFailed(gateFindings, req.Gate)
+	}
+
 	opts := mgithub.PostReviewOptions{
 		Suggest:       req.Suggest,
 		Approval:      req.Approval,
 		Gate:          req.Gate,
-		GateClean:     !engine.GateFailed(publishFindings, req.Gate) && !engine.SubagentsDegraded(res.Stats),
+		GateClean:     !engine.GateFailed(gateFindings, req.Gate) && !engine.SubagentsDegraded(res.Stats),
 		ReviewedFiles: reviewedFilesFromStats(res.Stats),
+		OpenFindings:  gateFindings,
 		FilterMode:    filterModeOf(req.FilterMode),
 		MinSeverity:   req.MinSeverity,
 		Format:        req.Format,
@@ -971,8 +1028,6 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 	// summary may be upserted twice for overflow; merging twice would double-count
 	// reopens). MergeLedger returns non-nil even when empty, so the summary always
 	// renders in lifecycle mode on the PR path.
-	now := time.Now()
-	ledger := mgithub.MergeLedger(info.PriorLedger, publishFindings, info.HeadSHA, diffPathSet(diffs), now)
 	approvalReason := ""
 
 	// renderSummary builds the summary body for a given omitted set. info.ReviewCount
@@ -984,6 +1039,7 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 			FilterMode:          filterModeOf(req.FilterMode),
 			ReviewID:            res.ID,
 			Walkthrough:         res.Walkthrough,
+			FollowUp:            carriedFilesFromStats(res.Stats) > 0,
 			FileSummaries:       res.FileSummaries,
 			Diagram:             res.Diagram,
 			Version:             cli.Version(),
@@ -1015,7 +1071,7 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 
 	// nil summaryFn: summary lives in the issue comment. COMMENT reviews keep the
 	// review body empty; APPROVE may add a short body.
-	pr, err := mgithub.PostReview(ctx, client, info, publishFindings, diffs, nil, skip, opts)
+	pr, err := mgithub.PostReview(ctx, client, info, blocking, diffs, nil, skip, opts)
 	if err != nil {
 		return err
 	}
@@ -1030,6 +1086,26 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 		return nil
 	}
 
+	offDiff := mgithub.MinSeverityFloor(mgithub.ActionableOffDiffFindings(publishFindings, diffs, ledger), opts.MinSeverity)
+	carriedOff := mgithub.CarriedOffDiff(ledger, publishFindings, diffs, opts.MinSeverity)
+	if url, oerr := mgithub.UpsertOffDiffComment(ctx, client, info, offDiff, diffs, carriedOff); oerr != nil {
+		slog.Warn("off-diff comment failed", "repo", info.Owner+"/"+info.Repo, "pr", info.Number, "head_sha", shortSHA(info.HeadSHA), "error", config.RedactString(oerr.Error()))
+	} else if url != "" {
+		if existing == nil {
+			existing = map[string]string{}
+		}
+		for _, f := range offDiff {
+			if fp := mgithub.Fingerprint(f); existing[fp] == "" {
+				existing[fp] = url
+			}
+		}
+		for _, e := range carriedOff {
+			if e.FP != "" && existing[e.FP] == "" {
+				existing[e.FP] = url
+			}
+		}
+	}
+
 	if action, _, uerr := mgithub.UpsertSummaryComment(ctx, client, info, renderSummary(pr.Omitted, pr.OmittedFindings, true)); uerr != nil {
 		// Only a successful PostReview earns the reusable publish marker.
 		slog.Warn("summary upsert failed (inline review still posted): " + config.RedactString(uerr.Error()))
@@ -1041,7 +1117,7 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 	if prStore != nil {
 		// PostReview already succeeded: the review is live. A store write failure must
 		// not discard that outcome: log (redacted), continue.
-		if terr := trackResolution(ctx, prStore, prKey, prior, publishFindings, diffs, pr.PostedFindings); terr != nil {
+		if terr := trackResolution(ctx, prStore, prKey, prior, publishFindings, diffs, pr.PostedFindings, info.StablePaths, info.StableFPs); terr != nil {
 			slog.Warn("pr-thread store tracking failed: " + config.RedactString(terr.Error()))
 		}
 	}
@@ -1050,6 +1126,12 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 	// PR-thread store): embed the actually-posted findings' scrubbed code anchors.
 	// Best-effort, never affects the published review.
 	ew.write(ctx, pr.PostedFindings, publishFindings, res.Stats)
+
+	if login, lerr := client.CurrentLogin(ctx); lerr != nil {
+		slog.Warn("response notice skipped", "repo", info.Owner+"/"+info.Repo, "pr", info.Number, "head_sha", shortSHA(info.HeadSHA), "reason", "comment_author_unverified", "error", config.RedactString(lerr.Error()))
+	} else if _, nerr := mgithub.UpsertResponseNotice(ctx, client, info, login, mgithub.OpenNoticeItems(ledger, existing, nil)); nerr != nil {
+		slog.Warn("response notice failed", "repo", info.Owner+"/"+info.Repo, "pr", info.Number, "head_sha", shortSHA(info.HeadSHA), "error", config.RedactString(nerr.Error()))
+	}
 
 	prResult.Posted = true
 	prResult.PostedInline = pr.Posted
@@ -1064,7 +1146,22 @@ func publishReviewWithDiffs(ctx stdctx.Context, client mgithub.Client, info *mgi
 // of inline comments + a summary. No fingerprint dedupe / summary upsert: a CheckRun
 // is replaced wholesale each run by the same name, so re-runs are naturally idempotent.
 func publishChecks(ctx stdctx.Context, client mgithub.Client, info *mgithub.PRInfo, res engine.ReviewResult, diffs []diff.Diff, prResult *cli.PRResult, req cli.PRReviewRequest, ew embedWriter) error {
-	gateClean := !engine.GateFailed(res.Findings, req.Gate) && !engine.SubagentsDegraded(res.Stats)
+	blocking := res.Findings
+	if err := retryTransient(ctx, maxGitHubAttempts, func() error {
+		return mgithub.ReloadPriorLedger(ctx, client, info)
+	}); err != nil {
+		slog.Warn("checks ledger reload failed, gating on this run",
+			"repo", info.Owner+"/"+info.Repo, "pr", info.Number, "head_sha", shortSHA(info.HeadSHA),
+			"error", config.RedactString(err.Error()))
+	} else {
+		ledger := mgithub.MergeReviewLedger(info, res.Findings, diffs, time.Now())
+		blocking = mgithub.GateFindings(res.Findings, ledger)
+	}
+	if prResult != nil {
+		prResult.BlockingGateKnown = true
+		prResult.BlockingGateFailed = engine.GateFailed(blocking, req.Gate)
+	}
+	gateClean := !engine.GateFailed(blocking, req.Gate) && !engine.SubagentsDegraded(res.Stats)
 	cr, err := mgithub.PostChecks(ctx, client, info, res.Findings, diffs, res.Stats, gateClean, filterModeOf(req.FilterMode))
 	if err != nil {
 		return err
@@ -1098,7 +1195,7 @@ func patchRepairedCount(stats map[string]any) int {
 // trackResolution records the actually-submitted findings as posted, then marks as
 // resolved any prior 'posted' fp absent from THIS run whose stored path is still in
 // the PR diff (a finding off the diff can't be re-posted, so absence isn't a fix).
-func trackResolution(ctx stdctx.Context, prStore store.PRThreadStore, key store.PRKey, prior []store.PRFinding, current []engine.Finding, diffs []diff.Diff, posted []mgithub.PostedFinding) error {
+func trackResolution(ctx stdctx.Context, prStore store.PRThreadStore, key store.PRKey, prior []store.PRFinding, current []engine.Finding, diffs []diff.Diff, posted []mgithub.PostedFinding, stable, untouched map[string]bool) error {
 	upserts := make([]store.PRFinding, 0, len(posted))
 	for _, pf := range posted {
 		upserts = append(upserts, store.PRFinding{Fingerprint: pf.Fingerprint, Path: pf.Path, Status: "posted"})
@@ -1115,7 +1212,7 @@ func trackResolution(ctx stdctx.Context, prStore store.PRThreadStore, key store.
 
 	var resolved []string
 	for _, pf := range prior {
-		if pf.Status == "posted" && !currentFPs[pf.Fingerprint] && pathsInDiff[pf.Path] {
+		if pf.Status == "posted" && !currentFPs[pf.Fingerprint] && pathsInDiff[pf.Path] && !stable[pf.Path] && !untouched[pf.Fingerprint] {
 			resolved = append(resolved, pf.Fingerprint)
 		}
 	}
@@ -1150,6 +1247,7 @@ func engineSubagents(in config.ReviewSubagents) engine.SubagentConfig {
 		MaxParallel:     in.MaxParallel,
 		MinFiles:        in.MinFiles,
 		MinContextBytes: in.MinContextBytes,
+		MaxBatchBytes:   in.MaxBatchBytes,
 		RequireAll:      true,
 	}
 	if in.RequireAll != nil {
@@ -1179,10 +1277,14 @@ func approveActionFor(event string) string {
 // reviewedFilesFromStats reads the engine's files_reviewed stat (a float64) so the
 // approve resolver can require ≥1 file actually reviewed.
 func reviewedFilesFromStats(stats map[string]any) int {
-	if v, ok := stats["files_reviewed"].(float64); ok {
-		return int(v)
-	}
-	return 0
+	v, _ := stats["files_reviewed"].(float64)
+	return int(v) + carriedFilesFromStats(stats)
+}
+
+// carriedFilesFromStats counts files an earlier review of this pull request covered.
+func carriedFilesFromStats(stats map[string]any) int {
+	v, _ := stats[engine.StatFilesUnchanged].(float64)
+	return int(v)
 }
 
 // agentAdapter bridges the concrete Anthropic agent (agent.Context) to the

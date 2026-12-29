@@ -30,11 +30,11 @@ Do not report when:
 
 ## Pinning and supply chain
 
-- A base image or action referenced by a moving tag (`:latest`, `@main`) is non-reproducible and can change under you; pin to a digest or a version tag — the failure mode is a silent supply-chain swap.
+- A base image, or a third-party action or reusable workflow, referenced by a moving tag (`:latest`, `@main`) is non-reproducible and can change under you; pin to a digest or a version tag - the failure mode is a silent supply-chain swap.
 - `curl ... | sh` in a build step runs unpinned remote code with no integrity check.
 
 Do not report when:
-- the action is pinned to a full commit SHA, or a digest/lock mechanism for the image is visible.
+- the action or reusable workflow is pinned to a full commit SHA, or a digest/lock mechanism for the image is visible.
 - the moving tag is in a dev-only or example file (compose.dev, docs snippet) the diff merely touched.
 
 ## Hardening
@@ -45,3 +45,9 @@ Do not report when:
 Do not report when:
 - the missing `USER` is in a builder stage of a multi-stage build; only the final stage runs.
 - `COPY . .` is covered by a `.dockerignore` visible in the repo, or the diff only moved the line.
+
+## Unit of change
+
+Default only. A repository rule that names a unit replaces this.
+
+One intent is one image or one workflow. Do not fold an application change into a CI-only diff, and do not fold a workflow change into an unrelated image.

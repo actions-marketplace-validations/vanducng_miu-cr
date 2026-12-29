@@ -34,7 +34,7 @@ func TestThinkingSettingParse(t *testing.T) {
 }
 
 func TestSupportsAnthropicThinking(t *testing.T) {
-	for _, m := range []string{"claude-sonnet-4-5", "claude-opus-4-1", "claude-3-7-sonnet-latest", "glm-5.2", "glm-4.6", "glm-4.5"} {
+	for _, m := range []string{"claude-sonnet-4-5", "claude-opus-4-1", "claude-3-7-sonnet-latest", "glm-5.2", "glm-4.6", "glm-4.5", "grok-4.7", "grok-4"} {
 		if !supportsAnthropicThinking(m) {
 			t.Fatalf("want thinking-capable: %s", m)
 		}
@@ -43,6 +43,35 @@ func TestSupportsAnthropicThinking(t *testing.T) {
 		if supportsAnthropicThinking(m) {
 			t.Fatalf("want NOT thinking-capable: %s", m)
 		}
+	}
+}
+
+func TestAnthropicAdaptiveOnly(t *testing.T) {
+	for m, want := range map[string]bool{
+		"claude-opus-5-5":              true,
+		"claude-sonnet-5-5":            true,
+		"claude-haiku-5-5":             true,
+		"claude-opus-5":                true,
+		"claude-opus-4-8":              true,
+		"claude-opus-4-7":              true,
+		"anthropic.claude-opus-4-8-v1": true,
+		"claude-opus-4-6":              false,
+		"claude-sonnet-4-5":            false,
+		"claude-opus-4-5-20251101":     false,
+		"claude-sonnet-4-20250514":     false,
+		"claude-3-7-sonnet-latest":     false,
+		"claude-3-7-sonnet-20250219":   false,
+		"claude-3-5-haiku-20241022":    false,
+		"claude-3-opus-20240229":       false,
+		"glm-5.3":                      false,
+		"grok-5":                       false,
+	} {
+		if got := anthropicAdaptiveOnly(m); got != want {
+			t.Errorf("anthropicAdaptiveOnly(%q) = %v, want %v", m, got, want)
+		}
+	}
+	if !supportsAnthropicThinking("claude-opus-5-5") {
+		t.Error("adaptive-only Claude must support thinking")
 	}
 }
 

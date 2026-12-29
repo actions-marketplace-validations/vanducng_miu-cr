@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -113,12 +114,17 @@ type Agent interface {
 	// its deterministic anchorer; "" means no usable quote (the finding stays
 	// dropped).
 	RelocateQuote(ctx stdctx.Context, rr RelocateRequest) (string, engine.Usage, error)
+	// JudgeReply runs one tools-less completion for a single developer reply on
+	// one finding. It must not review the rest of the pull request.
+	JudgeReply(ctx stdctx.Context, rr ReplyJudgeRequest) (ReplyVerdict, error)
 }
 
 const (
 	defaultMaxToolTurns = 24
 	maxEmptyRounds      = 3
-	maxTokens           = 8192
+	// A gateway can queue tool calls and hand them out one per reply, so refusals need more rounds than JSON repair.
+	maxRefusedRounds = 24
+	maxTokens        = 8192
 
 	// repairMaxTokens bounds the second-pass replacement: a single span's minimal
 	// edit, never a full review.
@@ -128,7 +134,7 @@ const (
 	// quote copied from the excerpt, never a full review.
 	relocateMaxTokens = 512
 
-	// Injected on the final tool turn (with tools withdrawn) so a budget-exhausted
+	// Injected on the final tool turn so a budget-exhausted
 	// large diff is forced to finalize into a real review, not a hard failure.
 	forceFinalizeNudge = "Tool budget reached. Reply now with ONLY the findings JSON {\"findings\":[...]} — no tools, no prose."
 )
@@ -139,10 +145,15 @@ type anthropicClient interface {
 	newMessage(ctx stdctx.Context, params anthropic.MessageNewParams) (*anthropic.Message, error)
 }
 
-type sdkAnthropicClient struct{ sdk anthropic.Client }
+type sdkAnthropicClient struct {
+	sdk    anthropic.Client
+	limits callLimits
+}
 
 func (c sdkAnthropicClient) newMessage(ctx stdctx.Context, params anthropic.MessageNewParams) (*anthropic.Message, error) {
-	return c.sdk.Messages.New(ctx, params)
+	return boundedCall(ctx, c.limits, "anthropic.messages", func(ctx stdctx.Context, budget time.Duration) (*anthropic.Message, error) {
+		return c.sdk.Messages.New(ctx, params, option.WithRequestTimeout(budget))
+	})
 }
 
 // anthropicAgent is the production Agent backed by the Anthropic Messages API.
@@ -158,7 +169,7 @@ type anthropicAgent struct {
 // config.KindAnthropic; see registry.go for the dispatch).
 func newAnthropicAgent(creds Credentials, timeout time.Duration) *anthropicAgent {
 	return &anthropicAgent{
-		client:      sdkAnthropicClient{sdk: anthropic.NewClient(anthropicOptions(creds)...)},
+		client:      sdkAnthropicClient{sdk: anthropic.NewClient(anthropicOptions(creds)...), limits: callLimits{cap: creds.CallTimeout, job: timeout}},
 		model:       creds.Model,
 		timeout:     timeout,
 		temperature: creds.Temperature,
@@ -171,7 +182,7 @@ func newAnthropicAgent(creds Credentials, timeout time.Duration) *anthropicAgent
 // When AuthToken is set it is sent as Authorization (and x-api-key is dropped);
 // otherwise APIKey goes via x-api-key.
 func anthropicOptions(creds Credentials) []option.RequestOption {
-	var opts []option.RequestOption
+	opts := []option.RequestOption{option.WithHTTPClient(providerHTTPClient())}
 	if creds.BaseURL != "" {
 		opts = append(opts, option.WithBaseURL(creds.BaseURL))
 	}
@@ -193,6 +204,28 @@ func reviewTools() []anthropic.ToolUnionParam {
 		out = append(out, tool)
 	}
 	return out
+}
+
+// applySampling sets thinking and temperature for every request site. Thinking
+// (review loop only) requires temperature unset and max_tokens above the budget;
+// adaptive-only Claude models take thinking.type=adaptive + output_config.effort
+// and reject temperature outright.
+func (a *anthropicAgent) applySampling(p *anthropic.MessageNewParams, think bool) {
+	adaptive := anthropicAdaptiveOnly(a.model)
+	if wantOn, effort := thinkingSetting(a.thinking); think && wantOn && supportsAnthropicThinking(a.model) {
+		budget := anthropicThinkingBudget(effort)
+		if adaptive {
+			p.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{}}
+			p.OutputConfig = anthropic.OutputConfigParam{Effort: anthropic.OutputConfigEffort(effort)}
+		} else {
+			p.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
+		}
+		p.MaxTokens = budget + p.MaxTokens
+		return
+	}
+	if !adaptive {
+		p.Temperature = anthropic.Float(a.temperature)
+	}
 }
 
 func (a *anthropicAgent) Review(ctx stdctx.Context, rc Context) (engine.ReviewOutput, error) {
@@ -221,42 +254,38 @@ func (a *anthropicAgent) Review(ctx stdctx.Context, rc Context) (engine.ReviewOu
 			anthropic.NewUserMessage(anthropic.NewTextBlock(userPrompt)),
 		},
 	}
-	// Extended thinking (when the model supports it) deepens analysis but REQUIRES
-	// temperature unset (Claude rejects temperature with thinking), and max_tokens
-	// must exceed the thinking budget. Otherwise apply the configured temperature.
-	if wantOn, effort := thinkingSetting(a.thinking); wantOn && supportsAnthropicThinking(a.model) {
-		budget := anthropicThinkingBudget(effort)
-		params.Thinking = anthropic.ThinkingConfigParamOfEnabled(budget)
-		params.MaxTokens = budget + maxTokens
-	} else {
-		params.Temperature = anthropic.Float(a.temperature)
-	}
+	a.applySampling(&params, true)
 
-	emptyRounds := 0
+	emptyRounds, refusedRounds := 0, 0
 	var usage engine.Usage
 	maxTurns := toolTurns(rc.Tools)
-	// Loop past maxTurns by maxEmptyRounds: once tools are withdrawn on turn
-	// maxTurns-1 the forced finalize gets the same bounded JSON-repair rounds an
-	// interior turn gets (params.Tools stays nil), rather than discarding the whole
-	// attempt to a full retry on one non-JSON reply.
-	for turn := 0; turn < maxTurns+maxEmptyRounds; turn++ {
+	// Loop past maxTurns by maxEmptyRounds: the forced finalize gets the same bounded
+	// JSON-repair rounds an interior turn gets, rather than discarding the whole
+	// attempt to a full retry on one non-JSON reply. Refused rounds are counted apart.
+	for turn := 0; turn < maxTurns+maxEmptyRounds+refusedRounds; turn++ {
 		if err := ctx.Err(); err != nil {
 			return engine.ReviewOutput{}, err
 		}
 		rc.progress(fmt.Sprintf("thinking… (turn %d)", turn+1))
 
-		// Final allowed turn: withdraw the tools so the model can no longer keep
-		// exploring and must answer, and fold the finalize nudge into the trailing
-		// user turn (the loop invariant guarantees the last message is user-role,
-		// so this avoids an illegal consecutive user message).
+		// Fold the finalize nudge into the trailing user turn (the loop invariant
+		// guarantees the last message is user-role, so this avoids an illegal
+		// consecutive user message).
 		if turn == maxTurns-1 {
-			params.Tools = nil
+			// A tools-less turn is cut to flattenedPromptRunes, so a larger review keeps its tools declared and has further calls refused.
+			if anthropicPromptRunes(system, params.Messages) <= flattenedPromptRunes {
+				params.Tools = nil
+			}
 			last := len(params.Messages) - 1
 			params.Messages[last].Content = append(params.Messages[last].Content, anthropic.NewTextBlock(forceFinalizeNudge))
 		}
 
+		send := params
+		if len(params.Tools) == 0 {
+			send.Messages = fitAnthropicPrompt(system, params.Messages, flattenedPromptRunes)
+		}
 		msg, err := retryProviderCall(ctx, rc.ProviderRetry, rc.Progress, "anthropic.messages", func() (*anthropic.Message, error) {
-			return a.client.newMessage(ctx, params)
+			return a.client.newMessage(ctx, send)
 		}, classifyAnthropicErr, anthropicProviderRetryable)
 		if err != nil {
 			return engine.ReviewOutput{}, err
@@ -266,6 +295,18 @@ func (a *anthropicAgent) Review(ctx stdctx.Context, rc Context) (engine.ReviewOu
 		usage.CacheReadTokens += msg.Usage.CacheReadInputTokens
 		usage.CacheCreationTokens += msg.Usage.CacheCreationInputTokens
 		params.Messages = append(params.Messages, msg.ToParam())
+
+		if turn >= maxTurns-1 {
+			if refused := refuseToolCalls(msg); len(refused) > 0 {
+				if refusedRounds >= maxRefusedRounds {
+					return engine.ReviewOutput{}, fmt.Errorf("agent: forced finalization produced no parseable findings, the model kept calling tools for %d rounds past the budget", refusedRounds)
+				}
+				refusedRounds++
+				slog.Info("agent: tool calls refused past the turn budget", "turn", turn+1, "max_turns", maxTurns, "refused", len(refused), "prompt_runes", anthropicPromptRunes(system, params.Messages), "reason_code", "tool_budget_reached")
+				params.Messages = append(params.Messages, anthropic.NewUserMessage(refused...))
+				continue
+			}
+		}
 
 		toolResults, finalText := a.dispatch(ctx, rc, turn, msg)
 		if len(toolResults) == 0 {
@@ -290,6 +331,16 @@ func (a *anthropicAgent) Review(ctx stdctx.Context, rc Context) (engine.ReviewOu
 	return engine.ReviewOutput{}, fmt.Errorf("agent: forced finalization produced no parseable findings after %d turns", maxTurns+maxEmptyRounds)
 }
 
+func refuseToolCalls(msg *anthropic.Message) []anthropic.ContentBlockParamUnion {
+	var refused []anthropic.ContentBlockParamUnion
+	for _, block := range msg.Content {
+		if block.Type == "tool_use" {
+			refused = append(refused, anthropic.NewToolResultBlock(block.ID, forceFinalizeNudge, true))
+		}
+	}
+	return refused
+}
+
 // RepairPatch issues one tools-less, code-only completion (system =
 // repairSystemPrompt, user = BuildRepairPrompt) and returns the fence-stripped,
 // trimmed reply. Reuses the same creds/client as Review; the ctx deadline owns
@@ -301,15 +352,16 @@ func (a *anthropicAgent) RepairPatch(ctx stdctx.Context, rr RepairRequest) (stri
 		defer cancel()
 	}
 	msg, err := retryProviderCall(ctx, rr.ProviderRetry, nil, "anthropic.repair", func() (*anthropic.Message, error) {
-		return a.client.newMessage(ctx, anthropic.MessageNewParams{
-			MaxTokens:   repairMaxTokens,
-			Temperature: anthropic.Float(a.temperature),
-			Model:       anthropic.Model(a.model),
-			System:      []anthropic.TextBlockParam{{Text: repairSystemPrompt}},
+		params := anthropic.MessageNewParams{
+			MaxTokens: repairMaxTokens,
+			Model:     anthropic.Model(a.model),
+			System:    []anthropic.TextBlockParam{{Text: repairSystemPrompt}},
 			Messages: []anthropic.MessageParam{
 				anthropic.NewUserMessage(anthropic.NewTextBlock(BuildRepairPrompt(rr))),
 			},
-		})
+		}
+		a.applySampling(&params, false)
+		return a.client.newMessage(ctx, params)
 	}, classifyAnthropicErr, anthropicProviderRetryable)
 	if err != nil {
 		return "", engine.Usage{}, err
@@ -340,15 +392,16 @@ func (a *anthropicAgent) RelocateQuote(ctx stdctx.Context, rr RelocateRequest) (
 		defer cancel()
 	}
 	msg, err := retryProviderCall(ctx, rr.ProviderRetry, nil, "anthropic.relocate", func() (*anthropic.Message, error) {
-		return a.client.newMessage(ctx, anthropic.MessageNewParams{
-			MaxTokens:   relocateMaxTokens,
-			Temperature: anthropic.Float(a.temperature),
-			Model:       anthropic.Model(a.model),
-			System:      []anthropic.TextBlockParam{{Text: relocateSystemPrompt}},
+		params := anthropic.MessageNewParams{
+			MaxTokens: relocateMaxTokens,
+			Model:     anthropic.Model(a.model),
+			System:    []anthropic.TextBlockParam{{Text: relocateSystemPrompt}},
 			Messages: []anthropic.MessageParam{
 				anthropic.NewUserMessage(anthropic.NewTextBlock(BuildRelocatePrompt(rr))),
 			},
-		})
+		}
+		a.applySampling(&params, false)
+		return a.client.newMessage(ctx, params)
 	}, classifyAnthropicErr, anthropicProviderRetryable)
 	if err != nil {
 		return "", engine.Usage{}, err
@@ -368,11 +421,10 @@ func (a *anthropicAgent) RelocateQuote(ctx stdctx.Context, rr RelocateRequest) (
 	return parseRepairReply(text.String()), u, nil
 }
 
-// parseRepairReply fence-strips the model reply and trims it consistently with
-// isCleanReplacement's own trimming so the re-validation gate sees identical
-// bytes. Empty after strip => no usable replacement.
+// parseRepairReply fence-strips the model reply without removing code indentation.
+// Empty after strip => no usable replacement.
 func parseRepairReply(reply string) string {
-	return strings.TrimRight(stripMarkdownFences(reply), "\r")
+	return stripCodeFences(reply)
 }
 
 // dispatch executes every tool_use block in msg, returning the tool_result

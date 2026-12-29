@@ -74,6 +74,52 @@ func TestHostRunnerPollsWithStoreCursorAndNoFileCursor(t *testing.T) {
 	}
 }
 
+func TestHostRunnerPollQueuesThreadReplyWithoutSyncOrApproval(t *testing.T) {
+	cfg := hostRunnerConfig(t)
+	cfg.Repos[0].ThreadResolutionSync = HostThreadResolutionSync{Mode: "off"}
+	cfg.Repos[0].Review.Approval.Mode = "off"
+	body := "finding\n<!-- miucr:fp=aaaaaaaaaaaaaaaa -->\n<!-- miu-cr-bot -->"
+	client := &replyScanClient{
+		login: "miucr",
+		review: []*github.PullRequestComment{
+			{ID: github.Ptr(int64(10)), Body: github.Ptr(body), User: &github.User{Login: github.Ptr("miucr")}},
+			{
+				ID: github.Ptr(int64(11)), InReplyTo: github.Ptr(int64(10)),
+				Body: github.Ptr("Deferred: tracked in #42 because this helper is unused and safe to ship later"),
+				User: &github.User{Login: github.Ptr("dev")}, AuthorAssociation: github.Ptr("NONE"),
+			},
+		},
+	}
+	cfg.NewGitHubClient = func(string) mgithub.Client { return client }
+	cfg.NewNotifGetter = func(string) notifGetter {
+		return &fakeNotifGetter{prs: map[string][]*github.PullRequest{"octo/hello": {
+			prWithMeta(7, "sha-A", "fix: ready", "dev", "User", nil, nil, false),
+		}}}
+	}
+	disp := cfg.Dispatcher.(*pollDispatcher)
+	r, err := NewHostRunner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var replies int
+	disp.mu.Lock()
+	for _, job := range disp.jobs {
+		if job.Kind == JobKindThreadReply && job.Reply != nil && job.Reply.CommentID == 11 {
+			replies++
+		}
+	}
+	disp.mu.Unlock()
+	if replies != 2 {
+		t.Fatalf("thread reply jobs = %d, want 2", replies)
+	}
+}
+
 func TestHostRunnerPollsAllPRPages(t *testing.T) {
 	cfg := hostRunnerConfig(t)
 	gh := &fakeNotifGetter{
@@ -223,6 +269,28 @@ func TestHostRunnerPrunesThreadResolutionSyncAfterReconcileError(t *testing.T) {
 	}
 }
 
+func TestReplyDispatchSkip(t *testing.T) {
+	cases := []struct {
+		result SubmitResult
+		reason string
+		warn   bool
+		skip   bool
+	}{
+		{SubmitQueued, "", false, false},
+		{SubmitCoalesced, "already_inflight", false, true},
+		{SubmitDuplicate, "already_inflight", false, true},
+		{SubmitFull, "queue_full", true, true},
+		{SubmitClosed, "dispatcher_closed", true, true},
+		{SubmitResult(99), "dispatch_rejected", true, true},
+	}
+	for _, tc := range cases {
+		reason, warn, skip := replyDispatchSkip(tc.result)
+		if reason != tc.reason || warn != tc.warn || skip != tc.skip {
+			t.Fatalf("%s: got %q warn=%v skip=%v", tc.result, reason, warn, skip)
+		}
+	}
+}
+
 func TestHostRunnerThreadResolutionSyncDropClearsThrottle(t *testing.T) {
 	now := time.Date(2026, 6, 28, 10, 0, 0, 0, time.UTC)
 	r := &HostRunner{
@@ -254,6 +322,7 @@ func TestHostRunnerThreadResolutionSyncDetachesFromPollContext(t *testing.T) {
 		Owner: "octo",
 		Repo:  "hello",
 		ThreadResolutionSync: HostThreadResolutionSync{
+			Mode:     "poll",
 			Interval: time.Minute,
 		},
 	}, prWithHead(1, "sha-A"), now)
@@ -525,6 +594,107 @@ func TestHostRunnerDebounceDelaysJobAvailability(t *testing.T) {
 	body := client.issueComments[0].GetBody()
 	if !strings.Contains(body, "Review queued") || !strings.Contains(body, "2026-07-03 12:02 UTC") {
 		t.Fatalf("queued summary status missing debounce detail:\n%s", body)
+	}
+}
+
+func TestHostRunnerLongDebounceShortensWhenChecksAreNotFailed(t *testing.T) {
+	cfg := hostRunnerConfig(t)
+	base := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
+	now := base
+	cfg.Now = func() time.Time { return now }
+	cfg.Repos[0].Debounce = 10 * time.Minute
+	st := cfg.Store.(*fakeHostStore)
+	client := &threadSyncContextClient{}
+	cfg.NewGitHubClient = func(string) mgithub.Client { return client }
+	r, err := NewHostRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewHostRunner: %v", err)
+	}
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	st.mu.Lock()
+	if !st.lastEnqueue.AvailableAt.Equal(base.Add(2 * time.Minute)) {
+		t.Fatalf("clean head available_at = %s, want %s", st.lastEnqueue.AvailableAt, base.Add(2*time.Minute))
+	}
+	st.mu.Unlock()
+
+	client.mu.Lock()
+	client.checks = []*github.CheckRun{{Name: github.Ptr("build"), Status: github.Ptr("completed"), Conclusion: github.Ptr("failure")}}
+	client.mu.Unlock()
+	now = base.Add(time.Minute)
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatalf("failed-check tick: %v", err)
+	}
+	st.mu.Lock()
+	var job store.HostJob
+	for _, j := range st.jobs {
+		job = j
+	}
+	if !job.AvailableAt.Equal(base.Add(2 * time.Minute)) {
+		t.Fatalf("failed check must not push a queued job later, available_at = %s", job.AvailableAt)
+	}
+	st.mu.Unlock()
+}
+
+func TestHostRunnerFailedChecksKeepLongDebounce(t *testing.T) {
+	cfg := hostRunnerConfig(t)
+	base := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
+	cfg.Now = func() time.Time { return base }
+	cfg.Repos[0].Debounce = 10 * time.Minute
+	st := cfg.Store.(*fakeHostStore)
+	client := &threadSyncContextClient{checks: []*github.CheckRun{{
+		Name: github.Ptr("build"), Status: github.Ptr("completed"), Conclusion: github.Ptr("failure"),
+	}}}
+	cfg.NewGitHubClient = func(string) mgithub.Client { return client }
+	r, err := NewHostRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewHostRunner: %v", err)
+	}
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.lastEnqueue.AvailableAt.Equal(base.Add(10 * time.Minute)) {
+		t.Fatalf("failed checks available_at = %s, want %s", st.lastEnqueue.AvailableAt, base.Add(10*time.Minute))
+	}
+}
+
+func TestHostRunnerPullsQueuedDebounceForwardWhenChecksRecover(t *testing.T) {
+	cfg := hostRunnerConfig(t)
+	base := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
+	now := base
+	cfg.Now = func() time.Time { return now }
+	cfg.Repos[0].Debounce = 10 * time.Minute
+	st := cfg.Store.(*fakeHostStore)
+	client := &threadSyncContextClient{checks: []*github.CheckRun{{
+		Name: github.Ptr("build"), Status: github.Ptr("completed"), Conclusion: github.Ptr("failure"),
+	}}}
+	cfg.NewGitHubClient = func(string) mgithub.Client { return client }
+	r, err := NewHostRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewHostRunner: %v", err)
+	}
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatalf("first tick: %v", err)
+	}
+	client.mu.Lock()
+	client.checks = nil
+	client.mu.Unlock()
+	now = base.Add(4 * time.Minute)
+	if err := r.Tick(stdctx.Background()); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	want := now.Add(2 * time.Minute)
+	var job store.HostJob
+	for _, j := range st.jobs {
+		job = j
+	}
+	if !job.AvailableAt.Equal(want) {
+		t.Fatalf("recovered checks available_at = %s, want %s", job.AvailableAt, want)
 	}
 }
 
@@ -1066,6 +1236,88 @@ func TestRunHostReturnsWhenRunnerDoesNotStop(t *testing.T) {
 	}
 }
 
+func TestRunHostDrainWaitsForSyncBudget(t *testing.T) {
+	oldGrace := runHostDrainGrace
+	oldSync := threadResolutionSyncTimeout
+	runHostDrainGrace = 20 * time.Millisecond
+	threadResolutionSyncTimeout = 200 * time.Millisecond
+	t.Cleanup(func() {
+		runHostDrainGrace = oldGrace
+		threadResolutionSyncTimeout = oldSync
+	})
+
+	cfg := hostRunnerConfig(t)
+	block := make(chan struct{})
+	cfg.Prune = HostPruneConfig{CompletedJobTTL: time.Hour}
+	cfg.Store.(*fakeHostStore).pruneBlock = block
+	r, err := NewHostRunner(cfg)
+	if err != nil {
+		t.Fatalf("NewHostRunner: %v", err)
+	}
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	r.enqueueThreadResolutionSync(stdctx.Background(), &threadSyncContextClient{hold: hold}, HostRepoConfig{
+		Slug:  "octo/hello",
+		Owner: "octo",
+		Repo:  "hello",
+		ThreadResolutionSync: HostThreadResolutionSync{
+			Mode:     "poll",
+			Interval: time.Minute,
+		},
+	}, prWithHead(1, "sha-A"), time.Now())
+
+	ctx, cancel := stdctx.WithCancel(stdctx.Background())
+	cancel()
+	start := time.Now()
+	err = RunHost(ctx, nil, r)
+	elapsed := time.Since(start)
+	close(block)
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("drain returned in %s, want the sync budget", elapsed)
+	}
+	if !errors.Is(err, ErrHostRunnerStopTimeout) {
+		t.Fatalf("RunHost error = %v, want stop deadline", err)
+	}
+}
+
+func TestHostRunnerCancelsSyncWhenDrainTimesOut(t *testing.T) {
+	now := time.Date(2026, 6, 28, 10, 0, 0, 0, time.UTC)
+	hold := make(chan struct{})
+	client := &threadSyncContextClient{hold: hold}
+	r := &HostRunner{
+		threadSyncLast: map[string]time.Time{},
+		log:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	r.enqueueThreadResolutionSync(stdctx.Background(), client, HostRepoConfig{
+		Slug:  "octo/hello",
+		Owner: "octo",
+		Repo:  "hello",
+		ThreadResolutionSync: HostThreadResolutionSync{
+			Mode:     "poll",
+			Interval: time.Minute,
+		},
+	}, prWithHead(1, "sha-A"), now)
+	if r.waitThreadResolutionSync(30 * time.Millisecond) {
+		t.Fatal("wait returned while sync was still blocked")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		r.mu.Lock()
+		active := r.threadSyncActive
+		r.mu.Unlock()
+		if active == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sync worker still active after drain timeout")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !errors.Is(client.issueContextErr(), stdctx.Canceled) {
+		t.Fatalf("worker context err = %v, want canceled", client.issueContextErr())
+	}
+}
+
 func TestHostRunnerWaitsForThreadResolutionSync(t *testing.T) {
 	r := &HostRunner{threadSyncActive: 1, threadSyncDone: make(chan struct{})}
 	done := make(chan struct{})
@@ -1087,6 +1339,8 @@ type threadSyncContextClient struct {
 	err           error
 	issueComments []*github.IssueComment
 	nextIssueID   int64
+	hold          <-chan struct{}
+	checks        []*github.CheckRun
 }
 
 func (c *threadSyncContextClient) issueContextErr() error {
@@ -1095,7 +1349,17 @@ func (c *threadSyncContextClient) issueContextErr() error {
 	return c.err
 }
 
+func (c *threadSyncContextClient) CurrentLogin(stdctx.Context) (string, error) {
+	return "reviewer", nil
+}
+
 func (c *threadSyncContextClient) ListIssueComments(ctx stdctx.Context, _, _ string, _ int, _ *github.IssueListCommentsOptions) ([]*github.IssueComment, *github.Response, error) {
+	if c.hold != nil {
+		select {
+		case <-ctx.Done():
+		case <-c.hold:
+		}
+	}
 	c.mu.Lock()
 	c.err = ctx.Err()
 	out := append([]*github.IssueComment(nil), c.issueComments...)
@@ -1164,7 +1428,9 @@ func (c *threadSyncContextClient) UpdateCheckRun(stdctx.Context, string, string,
 }
 
 func (c *threadSyncContextClient) ListCheckRunsForRef(stdctx.Context, string, string, string, *github.ListCheckRunsOptions) (*github.ListCheckRunsResults, *github.Response, error) {
-	return nil, nil, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &github.ListCheckRunsResults{CheckRuns: c.checks}, &github.Response{}, nil
 }
 
 func (c *threadSyncContextClient) GetCombinedStatus(stdctx.Context, string, string, string, *github.ListOptions) (*github.CombinedStatus, *github.Response, error) {
@@ -1419,6 +1685,11 @@ func (s *fakeHostStore) EnqueueHostJob(_ stdctx.Context, in store.HostJobInput) 
 	in.DedupeKey = store.HostJobDedupeKey(in)
 	s.lastEnqueue = in
 	if j, ok := s.jobs[in.DedupeKey]; ok {
+		if j.Status == "queued" && in.AvailableAt.Before(j.AvailableAt) {
+			j.AvailableAt = in.AvailableAt
+			s.jobs[in.DedupeKey] = j
+			return j, true, nil
+		}
 		if j.Status == "failed" && j.AvailableAt.After(in.Now) {
 			return j, false, nil
 		}
@@ -1448,9 +1719,24 @@ func (s *fakeHostStore) ClaimHostJob(_ stdctx.Context, in store.HostJobClaimInpu
 	if len(s.queued) == 0 {
 		return store.HostJobClaim{}, false, nil
 	}
-	key := s.queued[0]
-	s.queued = s.queued[1:]
-	job := s.jobs[key]
+	var deferred []string
+	var key string
+	var job store.HostJob
+	found := false
+	for len(s.queued) > 0 {
+		key = s.queued[0]
+		s.queued = s.queued[1:]
+		job = s.jobs[key]
+		if job.Status == "queued" && !job.AvailableAt.After(in.Now) {
+			found = true
+			break
+		}
+		deferred = append(deferred, key)
+	}
+	s.queued = append(deferred, s.queued...)
+	if !found {
+		return store.HostJobClaim{}, false, nil
+	}
 	job.Status = "running"
 	job.LeaseOwner = in.WorkerID
 	leaseUntil := in.Now.Add(in.LeaseDuration)

@@ -7,6 +7,14 @@ providers:
     kind: anthropic
     model: claude-sonnet-4-5-20250929
     auth_env: ANTHROPIC_API_KEY
+  chatgpt:                       # ChatGPT-plan OAuth: credential from `miucr login`
+    kind: openai                 # (oauth.json), so no auth_env/auth_command here
+    auth: oauth
+    model: gpt-5.5
+    quota:
+      dimension: requests        # codex reviews report no token usage; meter requests
+      limit: 200
+      window: 24h
 
 store:
   backend: postgres
@@ -89,7 +97,7 @@ review:
     default_action: include
     include_drafts: false
     comment_trigger_regexes:
-      - '(^|\s)(/miucr review\b|@vanducng\b)'
+      - '(^|\s)(/miucr review\b|@review-bot\b)'
     rules:
       - action: exclude
         title_regexes:
@@ -104,7 +112,7 @@ agent:
 
 host:
   enabled: true
-  addr: ":8080"
+  addr: ":8080"                  # console listener when host.console.enabled is true
   workers: 4
   webhook: false
   poll: true
@@ -133,8 +141,8 @@ host:
 
 repos:
   # Use case: noisy, high-traffic service repo — inline only medium+, keep the
-  # summary comment lean, and mirror manual "Resolve conversation" clicks into
-  # the summary ledger between pushes.
+  # summary comment lean, mirror manual "Resolve conversation" clicks into
+  # the summary ledger between pushes, and judge thread replies on that poll.
   - <<: *repo_defaults
     name: service-api
     slug: example-org/service-api
@@ -161,6 +169,7 @@ repos:
     slug: example-org/example-dbt-project
     git_url: https://github.com/example-org/example-dbt-project.git
     github_account: personal-pat
+    provider: chatgpt    # names a providers entry; omit to use default_provider
     review:
       thinking: medium   # full extended thinking adds latency/tokens with little
                          # finding delta on focused SQL diffs
@@ -169,9 +178,9 @@ repos:
         default_action: exclude   # allowlist mode: review only what matches below
         rules:
           - action: include
-            authors: ["vanducng"]
+            authors: ["alice"]
           - action: include
-            requested_reviewers: ["vanducng"]
+            requested_reviewers: ["review-bot"]
 
   # Use case: auto-approve when the review is clean enough — threshold approval
   # submits APPROVE when only P4 (or no) findings remain, with a note listing

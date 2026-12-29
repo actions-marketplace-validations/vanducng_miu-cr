@@ -2,6 +2,7 @@ package agent
 
 import (
 	stdctx "context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -29,6 +30,9 @@ type Credentials struct {
 	// Each backend decides if its model SUPPORTS thinking; when on it sends the
 	// provider's extended-thinking/reasoning params and omits temperature.
 	Thinking string
+	// CallTimeout caps one provider call (and each SDK retry attempt). 0 means no
+	// configured cap: the call gets the time left on the job.
+	CallTimeout time.Duration
 	// BaseURL overrides the provider endpoint. For Anthropic this routes the
 	// official SDK at an Anthropic-compatible gateway. Empty means the
 	// SDK/provider default.
@@ -63,6 +67,13 @@ type ResolveInput struct {
 	BaseURL   string // --base-url
 	AuthToken string // --auth-token
 	Model     string // --model
+
+	// Auth, when set, replaces the profile's auth mode and drops its credential
+	// sources: the serve host resolves its own provider secret into APIKey/AuthToken.
+	Auth string
+
+	// CallTimeout, when set, overrides [review].call_timeout (the host sets it per repo).
+	CallTimeout string
 
 	// OAuthResolver, when set, supplies the cached `miucr login` credential for
 	// the OpenAI path. It is injected by the cli/config layer so this package
@@ -105,6 +116,10 @@ func resolveWith(cfg config.Config, in ResolveInput) (Credentials, error) {
 			Exit:    1,
 		}
 	}
+	if auth := strings.TrimSpace(in.Auth); auth != "" {
+		prof.Auth = auth
+		prof.AuthToken, prof.AuthEnv, prof.AuthCommand = "", "", nil
+	}
 	var (
 		creds Credentials
 		err   error
@@ -131,6 +146,22 @@ func resolveWith(cfg config.Config, in ResolveInput) (Credentials, error) {
 		creds.Temperature = *cfg.Review.Temperature
 	}
 	creds.Thinking = cfg.Review.Thinking
+	callTimeout := cfg.Review.CallTimeout
+	if strings.TrimSpace(in.CallTimeout) != "" {
+		callTimeout = in.CallTimeout
+	}
+	if callTimeout != "" {
+		d, err := time.ParseDuration(callTimeout)
+		if err != nil || d < 0 {
+			return Credentials{}, &clierr.CLIError{
+				Code:    "config.invalid",
+				Message: fmt.Sprintf("[review].call_timeout %q is invalid: want a non-negative Go duration like 0s, 10m, or 25m", config.RedactString(callTimeout)),
+				Hint:    "fix [review].call_timeout (or repos[].review.call_timeout in the host config)",
+				Exit:    2,
+			}
+		}
+		creds.CallTimeout = d
+	}
 	return creds, nil
 }
 
@@ -377,10 +408,15 @@ func resolveOAuthCodex(in ResolveInput, prof config.Provider) (Credentials, bool
 	}
 	cred, ok, err := in.OAuthResolver(ctx)
 	if err != nil {
+		hint := "run `miucr login` again, or set OPENAI_API_KEY / --api-key"
+		var inner *clierr.CLIError
+		if errors.As(err, &inner) && inner.Hint != "" {
+			hint = inner.Hint
+		}
 		return Credentials{}, false, &clierr.CLIError{
 			Code:    "agent.oauth_unavailable",
 			Message: "cached login credential could not be resolved: " + config.RedactString(err.Error()),
-			Hint:    "run `miucr login` again, or set OPENAI_API_KEY / --api-key",
+			Hint:    hint,
 			Exit:    1,
 			Cause:   err,
 		}

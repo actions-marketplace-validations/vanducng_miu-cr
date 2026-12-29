@@ -142,6 +142,7 @@ type Review struct {
 	PromptFormat   string            `toml:"prompt_format,omitempty"` // xml (default) | markdown
 	Timeout        string            `toml:"timeout,omitempty"`
 	StalledTimeout string            `toml:"stalled_timeout,omitempty"`
+	CallTimeout    string            `toml:"call_timeout,omitempty"` // per provider call cap; "" or 0 = the time left on the review timeout
 	ProviderRetry  ProviderRetry     `toml:"provider_retry,omitempty"`
 	Temperature    *float64          `toml:"temperature,omitempty"` // nil → 0 (deterministic); see [review].temperature in providers.md
 	Thinking       string            `toml:"thinking,omitempty"`    // auto|off|low|medium|high; "" → auto (on when the model supports it). Thinking omits temperature.
@@ -258,6 +259,7 @@ type ReviewSubagents struct {
 	MaxParallel     int              `toml:"max_parallel,omitempty" yaml:"max_parallel,omitempty" json:"max_parallel,omitempty"`
 	MinFiles        int              `toml:"min_files,omitempty" yaml:"min_files,omitempty" json:"min_files,omitempty"`
 	MinContextBytes int              `toml:"min_context_bytes,omitempty" yaml:"min_context_bytes,omitempty" json:"min_context_bytes,omitempty"`
+	MaxBatchBytes   int              `toml:"max_batch_bytes,omitempty" yaml:"max_batch_bytes,omitempty" json:"max_batch_bytes,omitempty"`
 	RequireAll      *bool            `toml:"require_all,omitempty" yaml:"require_all,omitempty" json:"require_all,omitempty"`
 	Agents          []ReviewSubagent `toml:"agents,omitempty" yaml:"agents,omitempty" json:"agents,omitempty"`
 }

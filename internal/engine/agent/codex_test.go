@@ -135,6 +135,42 @@ func TestCodexAgentPostsResponsesAndParses(t *testing.T) {
 // RepairPatch must use the SAME SSE/stream path as Review (stream:true, Accept:
 // text/event-stream, no tools, repairSystemPrompt instructions) and return the
 // fence-stripped reply.
+func TestCodexAgentJudgeReply(t *testing.T) {
+	var gotBody codexReq
+	var gotAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = r.Header.Get("Accept")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &gotBody)
+		io.WriteString(w, codexMessageResp(`{"accept":true,"explanation":"tracked"}`))
+	}))
+	defer srv.Close()
+
+	a := newTestCodexAgent(t, srv)
+	got, err := a.JudgeReply(stdctx.Background(), ReplyJudgeRequest{Intent: "defer", Path: "a.go", Reply: "Deferred: tracked in #4 because this is safe to ship"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Accept || got.Explanation != "tracked" {
+		t.Fatalf("verdict = %+v", got)
+	}
+	if !gotBody.Stream {
+		t.Error("judge must use stream:true")
+	}
+	if gotAccept != "text/event-stream" {
+		t.Errorf("Accept = %q", gotAccept)
+	}
+	if len(gotBody.Tools) != 0 {
+		t.Errorf("judge must offer no tools, got %d", len(gotBody.Tools))
+	}
+	if gotBody.MaxOutputTokens != replyJudgeMaxTokens {
+		t.Errorf("max output tokens = %d", gotBody.MaxOutputTokens)
+	}
+	if len(gotBody.Input) == 0 || !strings.Contains(gotBody.Input[0].Content[0].Text, "a.go") {
+		t.Errorf("path missing from judge input: %+v", gotBody.Input)
+	}
+}
+
 func TestCodexAgentRepairPatch(t *testing.T) {
 	var gotBody codexReq
 	var gotAccept string
@@ -558,9 +594,9 @@ func TestCodexAgentResponseFailedRetryPath(t *testing.T) {
 		if calls != codexMaxAttempts {
 			t.Fatalf("calls = %d, want %d (transient response.failed must retry)", calls, codexMaxAttempts)
 		}
-		// status 0 ⇒ classifyCodexStatus returns nil ⇒ bare untyped error
-		if ce, ok := err.(*clierr.CLIError); ok {
-			t.Fatalf("transient give-up should be a bare error, got typed %+v", ce)
+		var ce *clierr.CLIError
+		if !errors.As(err, &ce) || ce.Code != codeUnavailable || !ce.Retry {
+			t.Fatalf("a transient give-up must stay retryable: %v", err)
 		}
 	})
 
@@ -580,6 +616,29 @@ func TestCodexAgentResponseFailedRetryPath(t *testing.T) {
 		}
 		if calls != 1 {
 			t.Fatalf("calls = %d, want 1 (permanent response.failed must not retry)", calls)
+		}
+	})
+
+	t.Run("context window is a typed terminal error", func(t *testing.T) {
+		shrinkCodexBackoff(t)
+		var calls int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			io.WriteString(w, codexFailedSSE("invalid_request_error", "context_length_exceeded", "prompt is too long"))
+		}))
+		defer srv.Close()
+
+		a := newTestCodexAgent(t, srv)
+		_, err := a.Review(stdctx.Background(), Context{Text: "diff"})
+		if err == nil {
+			t.Fatal("expected terminal error")
+		}
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1", calls)
+		}
+		var ce *clierr.CLIError
+		if !errors.As(err, &ce) || ce.Code != codeRequestTooLarge || ce.Retry {
+			t.Fatalf("got %v", err)
 		}
 	})
 }

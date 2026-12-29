@@ -15,6 +15,7 @@ import (
 
 	"github.com/vanducng/miu-cr/internal/config"
 	"github.com/vanducng/miu-cr/internal/engine"
+	"github.com/vanducng/miu-cr/internal/engine/agent"
 	ghub "github.com/vanducng/miu-cr/internal/github"
 	"github.com/vanducng/miu-cr/internal/sarif"
 )
@@ -52,18 +53,7 @@ func classifyReviewErr(err error, timeout time.Duration, ctxs ...stdctx.Context)
 	}
 	switch {
 	case errors.Is(err, stdctx.DeadlineExceeded):
-		msg := "review timed out"
-		if timeout > 0 { // only the CLI-owned deadline knows the budget; a 0 means the deadline came from elsewhere
-			msg = fmt.Sprintf("review timed out after %s", timeout)
-		}
-		return &CLIError{
-			Code:    "review.timeout",
-			Message: msg,
-			Hint:    "raise --timeout (e.g. 1800s) or narrow the diff",
-			Exit:    1,
-			Retry:   true,
-			Cause:   err,
-		}
+		return reviewTimeoutErr(err, timeout)
 	case errors.Is(err, stdctx.Canceled):
 		return &CLIError{
 			Code:    "review.canceled",
@@ -74,6 +64,36 @@ func classifyReviewErr(err error, timeout time.Duration, ctxs ...stdctx.Context)
 	default:
 		return err
 	}
+}
+
+const reviewRequeueNote = "the host requeues an open PR head while it is still current; a one-shot CLI review is not retried"
+
+// reviewTimeoutErr names the deadline that fired. A provider call reports its own
+// limit (*agent.CallTimeoutError); a bare DeadlineExceeded can only be the job
+// deadline, which the CLI-owned timeout describes.
+func reviewTimeoutErr(err error, timeout time.Duration) *CLIError {
+	out := &CLIError{Code: "review.timeout", Exit: 1, Retry: true, Cause: err}
+	jobMsg := "review timed out"
+	if timeout > 0 { // only the CLI-owned deadline knows the budget; a 0 means the deadline came from elsewhere
+		jobMsg = fmt.Sprintf("review timed out after %s", timeout)
+	}
+	out.Message = jobMsg
+	out.Hint = "raise --timeout (e.g. 1800s) or narrow the diff; " + reviewRequeueNote
+	var cte *agent.CallTimeoutError
+	if !errors.As(err, &cte) {
+		return out
+	}
+	switch cte.Limit {
+	case agent.LimitJobDeadline:
+		out.Message = jobMsg + ": " + cte.Error()
+	case agent.LimitCallTimeout:
+		out.Message = "review stopped: " + cte.Error()
+		out.Hint = "raise [review].call_timeout / repos[].review.call_timeout or narrow the diff; the job deadline had not been reached; " + reviewRequeueNote
+	default:
+		out.Message = "review stopped: " + cte.Error()
+		out.Hint = "check the provider gateway and the host log (reason_code=provider_call_timeout); " + reviewRequeueNote
+	}
+	return out
 }
 
 var errReviewStalled = errors.New("review stalled")
@@ -231,6 +251,10 @@ type PRResult struct {
 	// run (0/absent when --patch-repair is OFF). Source of truth is the engine stat.
 	PatchesRepaired int `json:"patches_repaired,omitempty"`
 
+	// BlockingGateKnown and BlockingGateFailed are the ledger-aware gate for the process exit.
+	BlockingGateKnown  bool `json:"-"`
+	BlockingGateFailed bool `json:"-"`
+
 	// Mode is the GitHub reporter used: review (inline+summary) | checks (CheckRun).
 	// Checks-only fields are populated under --mode checks; FallbackAnnotations counts
 	// ::error:: workflow annotations emitted on the fork-PR 403 fallback (0 normally).
@@ -283,9 +307,11 @@ type PRReviewRequest struct {
 	APIKey         string
 	BaseURL        string
 	AuthToken      string
+	Auth           string
 	Model          string
 	Timeout        time.Duration
 	StalledTimeout time.Duration
+	CallTimeout    string // per provider call cap ("" → cfg.Review.CallTimeout; host path sets it per-repo)
 	ProviderRetry  config.ProviderRetry
 
 	// Quota is the resolved provider's usage quota (nil = none). Threaded by the
@@ -379,7 +405,7 @@ func resolveGitHubToken(flag string) string {
 // when nothing at all provides auth: no config file on disk AND no LLM-credential
 // env var AND no --api-key/--auth-token flag. Soft by design: when a key or flag
 // IS present, this is a no-op and review proceeds (zero-config still works).
-func nudgeIfUnconfigured(apiKey, authToken string) error {
+func nudgeIfUnconfigured(ctx stdctx.Context, apiKey, authToken string) error {
 	if strings.TrimSpace(apiKey) != "" || strings.TrimSpace(authToken) != "" {
 		return nil
 	}
@@ -393,10 +419,12 @@ func nudgeIfUnconfigured(apiKey, authToken string) error {
 			return nil // user has a config file; let resolve emit any specific error
 		}
 	}
-	if p, perr := config.OAuthPath(); perr == nil && p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return nil // user has a cached `miucr login` credential; let resolve use it
-		}
+	st, err := openOAuthStore(ctx)
+	if err != nil {
+		return nil // let resolve surface the oauth store error
+	}
+	if _, ok, err := st.Load(ctx); err != nil || ok {
+		return nil // user has a cached `miucr login` credential; let resolve use it
 	}
 	return &CLIError{
 		Code:    "provider.unconfigured",
@@ -587,7 +615,7 @@ func reviewCommand(opts *options) *cobra.Command {
 					captureReasoning:  captureReasoning,
 				})
 			}
-			if err := nudgeIfUnconfigured(apiKey, authToken); err != nil {
+			if err := nudgeIfUnconfigured(cmd.Context(), apiKey, authToken); err != nil {
 				return err
 			}
 			if reviewer == nil {
@@ -688,7 +716,7 @@ func reviewCommand(opts *options) *cobra.Command {
 	f.StringVar(&model, "model", "", "Override the review model (else ANTHROPIC_MODEL/OPENAI_MODEL or pinned default)")
 	f.IntVar(&expand, "expand", 5, "Context lines added above/below each hunk in the new-content window (0 disables)")
 	f.IntVar(&tokenBudget, "token-budget", defaultTokenBudget, "Approximate token budget; over budget degrades context (0 disables)")
-	f.BoolVar(&deepContext, "deep-context", false, "Use heavier context defaults for large reviews: --expand 20, --token-budget 0, --timeout 900s, auto --context-hops unless those flags are set")
+	f.BoolVar(&deepContext, "deep-context", false, "Use heavier context defaults for large reviews: --expand 20, --token-budget 0, --timeout 30m, auto --context-hops unless those flags are set")
 	f.IntVar(&contextHops, "context-hops", 0, "Related-file context hop depth from changed files (0 disables, max 5)")
 	f.StringVar(&filterMode, "filter-mode", "diff_context", "Inline-eligibility filter on --pr: added|diff_context|file|nofilter (default diff_context; file/nofilter route off-diff findings to the summary/SARIF/local output, never inline)")
 	f.StringVar(&minSeverity, "min-severity", "", "Minimum severity posted INLINE on --pr: none|info|low|medium|high|critical (default keeps current behavior; below-threshold findings still appear in the summary histogram + SARIF, never inline)")
@@ -881,7 +909,7 @@ func runPRReview(cmd *cobra.Command, a prRunArgs) error {
 	if err := emitReview(cmd.OutOrStdout(), out, data, summary); err != nil {
 		return err
 	}
-	if prReviewer.GateFailed(out.Findings, a.gate) {
+	if prGateFailed(out, a.gate) {
 		return &CLIError{
 			Code:           "review.gate_failed",
 			Message:        fmt.Sprintf("findings reached gate %q", a.gate),
@@ -890,6 +918,13 @@ func runPRReview(cmd *cobra.Command, a prRunArgs) error {
 		}
 	}
 	return nil
+}
+
+func prGateFailed(out ReviewOutcome, gate string) bool {
+	if out.PR != nil && out.PR.BlockingGateKnown {
+		return out.PR.BlockingGateFailed
+	}
+	return prReviewer.GateFailed(out.Findings, gate)
 }
 
 // loadReviewDefaults loads [review] from config, validates it (config.invalid on

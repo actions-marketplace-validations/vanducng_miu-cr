@@ -55,6 +55,266 @@ comment with a new marker); subsequent re-runs dedupe normally. On a
 first M5 review **manually** (or off-hours) to absorb the one-time re-post before
 the next scheduled run.
 
+## [0.94.1](https://github.com/vanducng/miu-cr/compare/v0.94.0...v0.94.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **agent:** give queued tool calls more rounds before a large review fails ([#378](https://github.com/vanducng/miu-cr/issues/378)) ([63a3b0a](https://github.com/vanducng/miu-cr/commit/63a3b0a291f5cd95ad8217ea82ae652cd6c8be04))
+
+## [0.94.0](https://github.com/vanducng/miu-cr/compare/v0.93.1...v0.94.0) (2026-12-25)
+
+
+### Features
+
+* **engine:** review large diffs in batches and on the whole diff ([#376](https://github.com/vanducng/miu-cr/issues/376)) ([8827b18](https://github.com/vanducng/miu-cr/commit/8827b1845b8418e6217d203dd985d34305a710e8))
+
+## [0.93.1](https://github.com/vanducng/miu-cr/compare/v0.93.0...v0.93.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **github:** say when a failed review pass left files unreviewed ([#374](https://github.com/vanducng/miu-cr/issues/374)) ([17f5a62](https://github.com/vanducng/miu-cr/commit/17f5a62e2611ad4da5088fc58c7fcd4c842a5109))
+
+## [0.93.0](https://github.com/vanducng/miu-cr/compare/v0.92.5...v0.93.0) (2026-12-24)
+
+
+### Features
+
+* **review:** read only changed files on follow-up reviews ([#372](https://github.com/vanducng/miu-cr/issues/372)) ([9ac994d](https://github.com/vanducng/miu-cr/commit/9ac994dc896747a09706ba0032180a8f6e07099e))
+
+## [0.92.5](https://github.com/vanducng/miu-cr/compare/v0.92.4...v0.92.5) (2026-11-08)
+
+
+### Bug Fixes
+
+* **agent:** bound each provider call and name the deadline that fired ([#367](https://github.com/vanducng/miu-cr/issues/367)) ([32e3559](https://github.com/vanducng/miu-cr/commit/32e3559757a215f9c7c7b1f1fbf5c16c144cde05))
+
+## [0.92.4](https://github.com/vanducng/miu-cr/compare/v0.92.3...v0.92.4) (2026-11-01)
+
+
+### Bug Fixes
+
+* **agent:** use adaptive thinking and no temperature for current Claude models ([#365](https://github.com/vanducng/miu-cr/issues/365)) ([7ad982a](https://github.com/vanducng/miu-cr/commit/7ad982a0d415b0accdca377860ca72461755398f))
+
+## [0.92.3](https://github.com/vanducng/miu-cr/compare/v0.92.2...v0.92.3) (2026-10-29)
+
+
+### Bug Fixes
+
+* **docs:** focus the search input when the dialog itself holds focus ([#361](https://github.com/vanducng/miu-cr/issues/361)) ([4daca78](https://github.com/vanducng/miu-cr/commit/4daca78d76f32c9303dfc406e2be1eac72a01b3a))
+
+## [0.92.2](https://github.com/vanducng/miu-cr/compare/v0.92.1...v0.92.2) (2026-10-29)
+
+
+### Bug Fixes
+
+* **docs:** focus the search input even when Pagefind mounts late ([#359](https://github.com/vanducng/miu-cr/issues/359)) ([670c60f](https://github.com/vanducng/miu-cr/commit/670c60fea835a4ae771bfa19451650bc861d5a7e))
+
+## [0.92.1](https://github.com/vanducng/miu-cr/compare/v0.92.0...v0.92.1) (2026-10-29)
+
+
+### Bug Fixes
+
+* **mcp:** inherit the review timeout; thin docs, skill, and agent Markdown ([#355](https://github.com/vanducng/miu-cr/issues/355)) ([32c9e35](https://github.com/vanducng/miu-cr/commit/32c9e35f8b7c475f76fa9e15d82b29c434f0c11a))
+
+## [0.92.0](https://github.com/vanducng/miu-cr/compare/v0.91.0...v0.92.0) (2026-10-28)
+
+
+### Features
+
+* **rules:** judge change size from the repo unit ([#353](https://github.com/vanducng/miu-cr/issues/353)) ([d1d6cda](https://github.com/vanducng/miu-cr/commit/d1d6cda96ff73fada3172653574b0fafb5178528))
+
+## [0.91.0](https://github.com/vanducng/miu-cr/compare/v0.90.17...v0.91.0) (2026-10-27)
+
+
+### Features
+
+* **host:** per-repo provider override ([#348](https://github.com/vanducng/miu-cr/issues/348)) ([e07f323](https://github.com/vanducng/miu-cr/commit/e07f323e01f7f3408bae0e3ccc0eb3f201269ccd))
+* **oauth:** persist login in the postgres store ([#349](https://github.com/vanducng/miu-cr/issues/349)) ([c311667](https://github.com/vanducng/miu-cr/commit/c31166774379279bc1c57cd83965f43f82d27438))
+
+## [0.90.17](https://github.com/vanducng/miu-cr/compare/v0.90.16...v0.90.17) (2026-10-27)
+
+
+### Bug Fixes
+
+* **review:** limit follow-up findings to the new diff ([#350](https://github.com/vanducng/miu-cr/issues/350)) ([bc36fbd](https://github.com/vanducng/miu-cr/commit/bc36fbd9ae98b18d9f98235cac6350efcb4c2d5a))
+
+## [0.90.16](https://github.com/vanducng/miu-cr/compare/v0.90.15...v0.90.16) (2026-10-27)
+
+
+### Bug Fixes
+
+* **github:** posted one thread reply per comment ([#344](https://github.com/vanducng/miu-cr/issues/344)) ([e8fe3a7](https://github.com/vanducng/miu-cr/commit/e8fe3a74a06b88a36e19344f7a3f5ced8bfea7d4))
+
+## [0.90.15](https://github.com/vanducng/miu-cr/compare/v0.90.14...v0.90.15) (2026-10-23)
+
+
+### Bug Fixes
+
+* **github:** omit request URLs from review error notices ([#345](https://github.com/vanducng/miu-cr/issues/345)) ([af9328d](https://github.com/vanducng/miu-cr/commit/af9328d1a1e163c6e046375d9b2c45cdf4743e23))
+
+## [0.90.14](https://github.com/vanducng/miu-cr/compare/v0.90.13...v0.90.14) (2026-10-16)
+
+
+### Bug Fixes
+
+* **github:** do not treat a cancelled check as a failing head ([#342](https://github.com/vanducng/miu-cr/issues/342)) ([3d7cf27](https://github.com/vanducng/miu-cr/commit/3d7cf27a4d5be1584c1efb5a3cbd5d10e2a444b9))
+
+## [0.90.13](https://github.com/vanducng/miu-cr/compare/v0.90.12...v0.90.13) (2026-10-14)
+
+
+### Bug Fixes
+
+* **serve:** sync more open PRs and stop warning on an in-flight reply ([#340](https://github.com/vanducng/miu-cr/issues/340)) ([eb67805](https://github.com/vanducng/miu-cr/commit/eb6780562e1f1e7536396710c1e0481799df8ee4))
+
+## [0.90.12](https://github.com/vanducng/miu-cr/compare/v0.90.11...v0.90.12) (2026-10-13)
+
+
+### Bug Fixes
+
+* **github:** keep a moved check when the patch budget runs out ([#338](https://github.com/vanducng/miu-cr/issues/338)) ([376e0b1](https://github.com/vanducng/miu-cr/commit/376e0b1c461ab6d39b9e49ef6c5ab02896d6b6b7))
+
+## [0.90.11](https://github.com/vanducng/miu-cr/compare/v0.90.10...v0.90.11) (2026-10-13)
+
+
+### Bug Fixes
+
+* **github:** judge a moved check from the whole commit ([#336](https://github.com/vanducng/miu-cr/issues/336)) ([9391667](https://github.com/vanducng/miu-cr/commit/93916676b04ba757924596dfdb87a817bb333175))
+
+## [0.90.10](https://github.com/vanducng/miu-cr/compare/v0.90.9...v0.90.10) (2026-10-13)
+
+
+### Bug Fixes
+
+* **agent:** retry an opaque provider internal error ([#334](https://github.com/vanducng/miu-cr/issues/334)) ([65350f7](https://github.com/vanducng/miu-cr/commit/65350f705b5d843250703677601caafa943f8e68))
+
+## [0.90.9](https://github.com/vanducng/miu-cr/compare/v0.90.8...v0.90.9) (2026-10-12)
+
+
+### Bug Fixes
+
+* **github:** show the file name on the open-finding notice ([#332](https://github.com/vanducng/miu-cr/issues/332)) ([c23566e](https://github.com/vanducng/miu-cr/commit/c23566ecca0e6c2722fcb744ff21eff63aec321c))
+
+## [0.90.8](https://github.com/vanducng/miu-cr/compare/v0.90.7...v0.90.8) (2026-10-12)
+
+
+### Bug Fixes
+
+* **agent:** keep low and medium defects in the review ([#330](https://github.com/vanducng/miu-cr/issues/330)) ([ed21ba5](https://github.com/vanducng/miu-cr/commit/ed21ba53bd938080d9fc92b77d98319a1dd0cc9a))
+
+## [0.90.7](https://github.com/vanducng/miu-cr/compare/v0.90.6...v0.90.7) (2026-10-12)
+
+
+### Bug Fixes
+
+* **agent:** think with Grok and shorten a clean debounce ([#328](https://github.com/vanducng/miu-cr/issues/328)) ([012d8e6](https://github.com/vanducng/miu-cr/commit/012d8e61fcd5668c0638c0c3d1a02bd9e23c8bec))
+
+## [0.90.6](https://github.com/vanducng/miu-cr/compare/v0.90.5...v0.90.6) (2026-10-12)
+
+
+### Bug Fixes
+
+* **agent:** retry a model-catalog 400 ([#326](https://github.com/vanducng/miu-cr/issues/326)) ([37d1736](https://github.com/vanducng/miu-cr/commit/37d1736392685032dc44600fda37f67a8663848e))
+
+## [0.90.5](https://github.com/vanducng/miu-cr/compare/v0.90.4...v0.90.5) (2026-10-12)
+
+
+### Bug Fixes
+
+* **github:** approve a cleared head and shorten fix replies ([#324](https://github.com/vanducng/miu-cr/issues/324)) ([8e79569](https://github.com/vanducng/miu-cr/commit/8e79569ae347d5f95f84614bcde23676d2311b5f))
+
+## [0.90.4](https://github.com/vanducng/miu-cr/compare/v0.90.3...v0.90.4) (2026-10-11)
+
+
+### Bug Fixes
+
+* **agent:** fit tools-less prompts under gateway send budgets ([#322](https://github.com/vanducng/miu-cr/issues/322)) ([c3f6fb2](https://github.com/vanducng/miu-cr/commit/c3f6fb2f0bdc50118fdb5492f15aa5fe918dde61))
+
+## [0.90.3](https://github.com/vanducng/miu-cr/compare/v0.90.2...v0.90.3) (2026-10-11)
+
+
+### Bug Fixes
+
+* **github:** mention the author once and shorten review prose ([9981585](https://github.com/vanducng/miu-cr/commit/9981585ad5f13b68ea2b093da3a9927c9c8042f1))
+* **github:** mention the author once and shorten review prose ([c59fd5e](https://github.com/vanducng/miu-cr/commit/c59fd5e46b8f2bc1033eafc583142c2a337da3cf))
+
+## [0.90.2](https://github.com/vanducng/miu-cr/compare/v0.90.1...v0.90.2) (2026-10-11)
+
+
+### Bug Fixes
+
+* **github:** do not judge another reviewer's matching fingerprint ([5e4f7c2](https://github.com/vanducng/miu-cr/commit/5e4f7c2aeb88d50d7f1d53cd81c34e450c4fa481))
+* **github:** ignore replies on another reviewer's finding ([1b23c43](https://github.com/vanducng/miu-cr/commit/1b23c43bd1b6dc3c9d73d3f7d7abd2583514f911))
+* **github:** ignore replies on another reviewer's finding ([7b5a0d9](https://github.com/vanducng/miu-cr/commit/7b5a0d9e6c702df773d999a272fda0cab07e31fb))
+
+## [0.90.1](https://github.com/vanducng/miu-cr/compare/v0.90.0...v0.90.1) (2026-10-11)
+
+
+### Bug Fixes
+
+* **github:** do not link a removed file in a reply ([954c3c6](https://github.com/vanducng/miu-cr/commit/954c3c6ff73d9ed4a127db7d81e61a6847f86a3b))
+* **github:** keep reply wording and blob links on live files ([0da1a07](https://github.com/vanducng/miu-cr/commit/0da1a07aef2e862877162c2793a44cc6826a089e))
+* **github:** keep the judge reason and test reply pickup ([30cba17](https://github.com/vanducng/miu-cr/commit/30cba178245bc94185f7b0c5d524c5b259594eb5))
+* **github:** leave double-backtick paths as code ([7324527](https://github.com/vanducng/miu-cr/commit/732452718a0552b8f9673bcc9a99de1becee82e1))
+* **host:** answer pull request replies on the next poll ([0fbbff2](https://github.com/vanducng/miu-cr/commit/0fbbff2b1569030b9d93a3d8c034c4c2aa308a0b))
+* **host:** answer pull request replies on the next poll ([0ba9637](https://github.com/vanducng/miu-cr/commit/0ba9637e9b513dd4a9cef3d227c72c28b33f82d6))
+* **host:** drop the unused reply-scan result ([cbce58b](https://github.com/vanducng/miu-cr/commit/cbce58b583cd3ce6a2f6bc7782f0124c6ffdd384))
+* **host:** list thread replies on every poll ([74bb86e](https://github.com/vanducng/miu-cr/commit/74bb86eaf63ea359892e8ca5db25f626f68319c4))
+
+## [0.90.0](https://github.com/vanducng/miu-cr/compare/v0.89.12...v0.90.0) (2026-10-10)
+
+
+### Features
+
+* **github:** answer review-thread replies and surface off-diff findings ([6b83cfd](https://github.com/vanducng/miu-cr/commit/6b83cfda7ce27aaa53cf8544305a18abc8de8306))
+* **github:** answer review-thread replies and surface off-diff findings ([7f8d714](https://github.com/vanducng/miu-cr/commit/7f8d7141df352cc0829ccf1b4e850c5d04150ea2))
+
+
+### Bug Fixes
+
+* **github:** abort a publish that cannot reread the ledger ([fa9d476](https://github.com/vanducng/miu-cr/commit/fa9d476b750fc1574ec866c0b1482300e0aa0e2f))
+* **github:** answer webhook reply failures and match paths exactly ([0490b4b](https://github.com/vanducng/miu-cr/commit/0490b4b79f560a4f658776409ff730f33608efb0))
+* **github:** bound reply retries and align the gate with deferrals ([9b71b65](https://github.com/vanducng/miu-cr/commit/9b71b65b25913825c1d97ba9686d26694e318727))
+* **github:** cool down quota failures and cover the host reply scan ([4fa82bd](https://github.com/vanducng/miu-cr/commit/4fa82bd413f5733a327533bd8bbe254d75aa072c))
+* **github:** do not claim a handled reply is on the wrong thread ([64e3d69](https://github.com/vanducng/miu-cr/commit/64e3d695dd78b983c10671369f4bdc97d5d6731d))
+* **github:** do not retry rate limits or close a reopened finding ([20e485d](https://github.com/vanducng/miu-cr/commit/20e485d185f93e1f1c613a78bce58b893617b361))
+* **github:** honor quota reset windows and keep clipped text valid ([d78beab](https://github.com/vanducng/miu-cr/commit/d78beab46e63d7889c445e57d5313d1620043c7a))
+* **github:** keep rate-limit retries and still publish a check ([022d6ad](https://github.com/vanducng/miu-cr/commit/022d6ad5f7d504ce2bfb358892ac61ad6fa76d04))
+* **github:** keep reply judgment off the summary lock ([ed46514](https://github.com/vanducng/miu-cr/commit/ed46514ef0f1496ebf76ed2d68b878f33731fa73))
+* **github:** keep the ledger on error notices and stop bad verdict loops ([824f17f](https://github.com/vanducng/miu-cr/commit/824f17f1b3403104d47a1bf7622c0a1f45e8c60b))
+* **github:** keep the ledger trust bit when the summary is reread ([812f52a](https://github.com/vanducng/miu-cr/commit/812f52a82917a2360cccb73d1e132227bac53dbf))
+* **github:** let a named reply reach an unposted finding ([86998c0](https://github.com/vanducng/miu-cr/commit/86998c08ad170aa6ff900f130b0fab19f3c75b62))
+* **github:** page commit files and read both rate-limit windows ([74d2bbe](https://github.com/vanducng/miu-cr/commit/74d2bbe956158c4d0d0c22edebfed511e52d15bf))
+* **github:** post one failure note and gate checks on blocking findings ([c5746b9](https://github.com/vanducng/miu-cr/commit/c5746b9620082d89d21bed41db61a9ecffefb534))
+* **github:** post the webhook failure note after the job context ends ([eba3dde](https://github.com/vanducng/miu-cr/commit/eba3ddeed58fe1243422ee5b72732615686016d9))
+* **github:** reload the ledger for checks and honor provider rate limits ([3fdf6e5](https://github.com/vanducng/miu-cr/commit/3fdf6e5dbcd7c65f7577a6fde4e5eecbe13cdd02))
+* **github:** retry the ledger reload and gate dry runs the same way ([fd9bf41](https://github.com/vanducng/miu-cr/commit/fd9bf41ef32cc039244e7d64880ef9b288341377))
+* **github:** serialize summary updates and restrict who can close findings ([ad9e3be](https://github.com/vanducng/miu-cr/commit/ad9e3be1044efe00c566cd66e5b2819d806b0071))
+* **github:** stop replaying handled replies and racing the thread sync ([80054bb](https://github.com/vanducng/miu-cr/commit/80054bbddba7fe2589b2d3e3931b0bf04d52cbfa))
+* **serve:** skip a busy summary update and cover reply judge requests ([90fe578](https://github.com/vanducng/miu-cr/commit/90fe57870309e5b3d342ed9209fa2297070b34b2))
+
+## [0.89.12](https://github.com/vanducng/miu-cr/compare/v0.89.11...v0.89.12) (2026-10-09)
+
+
+### Bug Fixes
+
+* **github:** keep deferred approval on the caller's own summary ([#310](https://github.com/vanducng/miu-cr/issues/310)) ([5004d7a](https://github.com/vanducng/miu-cr/commit/5004d7a4569c121d0303fd5caafcf778344001f1))
+
+## [0.89.11](https://github.com/vanducng/miu-cr/compare/v0.89.10...v0.89.11) (2026-10-09)
+
+
+### Bug Fixes
+
+* **github:** approve a clean review once CI succeeds ([#308](https://github.com/vanducng/miu-cr/issues/308)) ([5422a83](https://github.com/vanducng/miu-cr/commit/5422a83cee9b22c9cde7ea32e93f590ec825e5e8))
+
+## [0.89.10](https://github.com/vanducng/miu-cr/compare/v0.89.9...v0.89.10) (2026-09-16)
+
+
+### Bug Fixes
+
+* **github:** preserve file indent on one-click suggestions ([9d8516d](https://github.com/vanducng/miu-cr/commit/9d8516d094f780ffd4070a87e3c80b86d20135b1))
+
 ## [0.89.9](https://github.com/vanducng/miu-cr/compare/v0.89.8...v0.89.9) (2026-08-24)
 
 

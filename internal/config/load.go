@@ -142,6 +142,9 @@ func mergeReview(base, file Review) Review {
 	if file.StalledTimeout != "" {
 		out.StalledTimeout = file.StalledTimeout
 	}
+	if file.CallTimeout != "" {
+		out.CallTimeout = file.CallTimeout
+	}
 	out.ProviderRetry = MergeProviderRetry(base.ProviderRetry, file.ProviderRetry)
 	if file.Temperature != nil {
 		out.Temperature = file.Temperature
@@ -289,6 +292,9 @@ func MergeReviewSubagents(base, file ReviewSubagents) ReviewSubagents {
 	}
 	if file.MinContextBytes != 0 {
 		out.MinContextBytes = file.MinContextBytes
+	}
+	if file.MaxBatchBytes != 0 {
+		out.MaxBatchBytes = file.MaxBatchBytes
 	}
 	if file.RequireAll != nil {
 		out.RequireAll = file.RequireAll

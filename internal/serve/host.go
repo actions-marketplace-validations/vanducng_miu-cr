@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/go-github/v84/github"
 
+	"github.com/vanducng/miu-cr/internal/cli/clierr"
 	"github.com/vanducng/miu-cr/internal/config"
 	mgithub "github.com/vanducng/miu-cr/internal/github"
 	"github.com/vanducng/miu-cr/internal/store"
@@ -24,11 +25,24 @@ import (
 
 const maxHostClaimsPerTick = 32
 const defaultHostJobLeaseDuration = 2 * time.Minute
+
+// quietHeadDebounce is the short wait used when a longer debounce is configured
+// and the head has no failed checks. A failed check keeps the full debounce.
+const quietHeadDebounce = 2 * time.Minute
 const hostJobHeartbeatInterval = 30 * time.Second
 const hostFailedRetryBase = 5 * time.Minute
 const hostFailedRetryCap = time.Hour
+
+// hostNoRetryAt is past any retry window: the store requeues a failed job once available_at has passed, and an over-size request fails the same way every time.
+var hostNoRetryAt = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
 const defaultThreadResolutionSyncInterval = 5 * time.Minute
-const maxThreadResolutionSyncWorkers = 2
+
+// Shared by the sync worker and RunHost drain so shutdown waits out an in-flight approval retry.
+var threadResolutionSyncTimeout = 30 * time.Second
+
+// Eight so one poll can sync more than the two already running.
+const maxThreadResolutionSyncWorkers = 8
 
 var runHostDrainGrace = 10 * time.Second
 var hostPRFilterRegexCache sync.Map
@@ -102,27 +116,28 @@ type HostRepoConfig struct {
 }
 
 type HostRunner struct {
-	mu               sync.Mutex
-	store            store.HostStore
-	repos            []HostRepoConfig
-	tokens           map[string]HostTokenSource
-	reload           HostReloadFunc
-	src              pollSource
-	interval         time.Duration
-	disp             Dispatcher
-	log              *slog.Logger
-	reviewTO         time.Duration
-	workerID         string
-	newGetter        func(string) notifGetter
-	newGitHubClient  func(string) mgithub.Client
-	prune            HostPruneConfig
-	janitorInterval  time.Duration
-	now              func() time.Time
-	threadSyncLast   map[string]time.Time
-	threadSyncActive int
-	threadSyncDone   chan struct{}
-	threadSyncStop   bool
-	activeJobs       map[prKey]activeHostJob
+	mu                sync.Mutex
+	store             store.HostStore
+	repos             []HostRepoConfig
+	tokens            map[string]HostTokenSource
+	reload            HostReloadFunc
+	src               pollSource
+	interval          time.Duration
+	disp              Dispatcher
+	log               *slog.Logger
+	reviewTO          time.Duration
+	workerID          string
+	newGetter         func(string) notifGetter
+	newGitHubClient   func(string) mgithub.Client
+	prune             HostPruneConfig
+	janitorInterval   time.Duration
+	now               func() time.Time
+	threadSyncLast    map[string]time.Time
+	threadSyncActive  int
+	threadSyncDone    chan struct{}
+	threadSyncStop    bool
+	threadSyncCancels []*threadSyncCancel
+	activeJobs        map[prKey]activeHostJob
 }
 
 type hostRunnerSnapshot struct {
@@ -551,6 +566,14 @@ func (h *HostRunner) pollRepo(ctx stdctx.Context, snap hostRunnerSnapshot, repo 
 		}
 		return ghClient
 	}
+	var botLogin string
+	var loginOnce sync.Once
+	lookupLogin := func() string {
+		loginOnce.Do(func() {
+			botLogin, _ = getGitHubClient().CurrentLogin(ctx)
+		})
+		return botLogin
+	}
 	now := h.now().UTC()
 	if err := h.store.UpsertHostPollCursor(ctx, store.HostPollCursorInput{RepoID: repoID, Source: string(sourcePulls), Cursor: now.Format(time.RFC3339Nano), LastPolledAt: now}); err != nil {
 		return pollFloor, err
@@ -568,6 +591,7 @@ func (h *HostRunner) pollRepo(ctx stdctx.Context, snap hostRunnerSnapshot, repo 
 			h.log.Debug("host: PR ignored by filter", hostPRFilterLogAttrs(repo, pr, decision)...)
 			continue
 		}
+		h.scanRepliesOnPoll(ctx, getGitHubClient(), repo, pr, token, lookupLogin())
 		if head == "" {
 			openNumbers = append(openNumbers, number)
 			continue
@@ -590,6 +614,7 @@ func (h *HostRunner) pollRepo(ctx stdctx.Context, snap hostRunnerSnapshot, repo 
 			h.log.Warn("host: failed to upsert PR session", "repo", repo.Slug, "pr", number, "error", config.RedactString(err.Error()))
 			continue
 		}
+		delay := reviewDebounce(repo.Debounce, headChecksFailing(ctx, h, getGitHubClient(), repo, head))
 		job, queued, err := h.store.EnqueueHostJob(ctx, store.HostJobInput{
 			RepoID:     repoID,
 			SessionID:  session.ID,
@@ -600,20 +625,20 @@ func (h *HostRunner) pollRepo(ctx stdctx.Context, snap hostRunnerSnapshot, repo 
 			PromptHash: repo.PromptHash,
 			RulesHash:  repo.RulesHash,
 			// Debounce: not claimable until the head has been stable this long. ON
-			// CONFLICT(dedupe_key) DO NOTHING anchors this to the head's first enqueue
-			// (no forward slide on later polls); a newer head supersedes this queued
-			// job before it becomes claimable. 0 => now (review immediately).
-			AvailableAt: now.Add(repo.Debounce),
+			// CONFLICT the first enqueue wins, except a later poll may move a queued
+			// job earlier. A newer head supersedes this job before it is claimable.
+			// 0 => now (review immediately).
+			AvailableAt: now.Add(delay),
 			Now:         now,
 		})
 		if err != nil {
 			h.log.Warn("host: failed to enqueue PR review", "repo", repo.Slug, "pr", number, "error", config.RedactString(err.Error()))
 			continue
 		}
-		if queued && repo.Debounce > 0 && job.AvailableAt.After(now) {
-			h.updateQueuedSummaryStatus(ctx, getGitHubClient(), repo, pr, job.AvailableAt, repo.Debounce)
+		if queued && delay > 0 && job.AvailableAt.After(now) {
+			h.updateQueuedSummaryStatus(ctx, getGitHubClient(), repo, pr, job.AvailableAt, delay)
 		}
-		if repo.ThreadResolutionSync.Enabled() {
+		if repo.ThreadResolutionSync.Enabled() || deferredApprovalEnabled(repo.Review.Approval) {
 			h.enqueueThreadResolutionSync(ctx, getGitHubClient(), repo, pr, now)
 		}
 	}
@@ -635,9 +660,43 @@ func (h *HostRunner) pollRepo(ctx stdctx.Context, snap hostRunnerSnapshot, repo 
 	return pollFloor, nil
 }
 
+func reviewDebounce(configured time.Duration, checksFailing bool) time.Duration {
+	if checksFailing || configured <= quietHeadDebounce {
+		return configured
+	}
+	return quietHeadDebounce
+}
+
+func headChecksFailing(ctx stdctx.Context, h *HostRunner, client mgithub.Client, repo HostRepoConfig, head string) bool {
+	if repo.Debounce <= quietHeadDebounce || client == nil || head == "" {
+		return false
+	}
+	failing, err := mgithub.HeadChecksFailing(ctx, client, repo.Owner, repo.Repo, head)
+	if err != nil {
+		h.log.Warn("host: check status unavailable, keeping full debounce",
+			"repo", repo.Slug, "head_sha", ShortSHA(head), "reason", "checks_unverified",
+			"error", config.RedactString(err.Error()))
+		return true
+	}
+	return failing
+}
+
 func (h *HostRunner) updateQueuedSummaryStatus(ctx stdctx.Context, client mgithub.Client, repo HostRepoConfig, pr *github.PullRequest, availableAt time.Time, debounce time.Duration) {
 	info := hostPRInfo(repo, pr)
-	action, url, err := mgithub.UpsertSummaryStatus(ctx, client, info, mgithub.RenderQueuedSummaryStatus(info, availableAt, debounce), mgithub.RenderQueuedSummary(info, availableAt, debounce, ""))
+	key := fmt.Sprintf("%s/%s#%d", info.Owner, info.Repo, info.Number)
+	var action mgithub.UpsertAction
+	var url string
+	var err error
+	ran, _ := TryWithPRFlight(key, func() error {
+		action, url, err = mgithub.UpsertSummaryStatus(ctx, client, info, mgithub.RenderQueuedSummaryStatus(info, availableAt, debounce), mgithub.RenderQueuedSummary(info, availableAt, debounce, ""))
+		return nil
+	})
+	if !ran {
+		h.log.Debug("host: queued summary status skipped",
+			"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA),
+			"reason", "pr_flight_busy")
+		return
+	}
 	if err != nil {
 		h.log.Warn("host: failed to update queued summary status",
 			"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA),
@@ -681,6 +740,7 @@ func hostPRInfo(repo HostRepoConfig, pr *github.PullRequest) *mgithub.PRInfo {
 		ChangedFiles:      pr.GetChangedFiles(),
 		Additions:         int64(pr.GetAdditions()),
 		Deletions:         int64(pr.GetDeletions()),
+		AuthorLogin:       pr.GetUser().GetLogin(),
 		AuthorAssociation: pr.GetAuthorAssociation(),
 		IsFork:            isFork,
 	}
@@ -747,12 +807,47 @@ func (h *HostRunner) enqueueThreadResolutionSync(ctx stdctx.Context, client mgit
 		}
 		return
 	}
+	syncCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), threadResolutionSyncTimeout)
+	tracked := h.trackSyncCancel(cancel)
 	go func() {
 		defer h.finishThreadResolutionSync()
-		syncCtx, cancel := stdctx.WithTimeout(stdctx.WithoutCancel(ctx), runHostDrainGrace)
+		defer h.untrackSyncCancel(tracked)
 		defer cancel()
 		h.syncThreadResolution(syncCtx, client, repo, info, now)
 	}()
+}
+
+type threadSyncCancel struct {
+	fn stdctx.CancelFunc
+}
+
+func (h *HostRunner) trackSyncCancel(fn stdctx.CancelFunc) *threadSyncCancel {
+	item := &threadSyncCancel{fn: fn}
+	h.mu.Lock()
+	h.threadSyncCancels = append(h.threadSyncCancels, item)
+	h.mu.Unlock()
+	return item
+}
+
+func (h *HostRunner) untrackSyncCancel(item *threadSyncCancel) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	kept := h.threadSyncCancels[:0]
+	for _, c := range h.threadSyncCancels {
+		if c != item {
+			kept = append(kept, c)
+		}
+	}
+	h.threadSyncCancels = kept
+}
+
+func (h *HostRunner) cancelThreadSyncs() {
+	h.mu.Lock()
+	items := append([]*threadSyncCancel(nil), h.threadSyncCancels...)
+	h.mu.Unlock()
+	for _, item := range items {
+		item.fn()
+	}
 }
 
 func (h *HostRunner) finishThreadResolutionSync() {
@@ -768,7 +863,140 @@ func (h *HostRunner) finishThreadResolutionSync() {
 	}
 }
 
+func deferredApprovalEnabled(policy config.ApprovalPolicy) bool {
+	return policy.Mode == "clean" || policy.Mode == "threshold"
+}
+
 func (h *HostRunner) syncThreadResolution(ctx stdctx.Context, client mgithub.Client, repo HostRepoConfig, info *mgithub.PRInfo, now time.Time) {
+	key := fmt.Sprintf("%s/%s#%d", info.Owner, info.Repo, info.Number)
+	_ = WithPRFlight(key, func() error {
+		if repo.ThreadResolutionSync.Enabled() {
+			h.syncConversationResolution(ctx, client, repo, info, now)
+		}
+		if deferredApprovalEnabled(repo.Review.Approval) {
+			h.retryDeferredApproval(ctx, client, repo, info)
+		}
+		return nil
+	})
+}
+
+func (h *HostRunner) retryDeferredApproval(ctx stdctx.Context, client mgithub.Client, repo HostRepoConfig, info *mgithub.PRInfo) {
+	res, err := mgithub.RetryDeferredApproval(ctx, client, info, repo.Review.Approval)
+	attrs := []any{"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA), "reason", res.Reason}
+	if res.Approved {
+		attrs = append(attrs, "approved", true)
+	}
+	if res.Cleared {
+		attrs = append(attrs, "cleared", true)
+	}
+	if err != nil || mgithub.DeferredApprovalNeedsAttention(res.Reason) {
+		if err != nil {
+			attrs = append(attrs, "error", config.RedactString(err.Error()))
+		}
+		h.log.Warn("host: deferred approval retry failed", attrs...)
+		return
+	}
+	if res.Approved || res.Cleared {
+		h.log.Info("host: deferred approval retry finished", attrs...)
+		return
+	}
+	h.log.Debug("host: deferred approval retry skipped", attrs...)
+}
+
+func (h *HostRunner) scanRepliesOnPoll(ctx stdctx.Context, client mgithub.Client, repo HostRepoConfig, pr *github.PullRequest, token, botLogin string) {
+	if pr == nil || pr.GetNumber() <= 0 {
+		return
+	}
+	h.log.Debug("host: scanning thread replies",
+		"repo", repo.Slug, "pr", pr.GetNumber(), "reason", "poll")
+	h.scanThreadReplies(ctx, client, repo, hostPRInfo(repo, pr), token, botLogin)
+}
+
+func (h *HostRunner) scanThreadReplies(ctx stdctx.Context, client mgithub.Client, repo HostRepoConfig, info *mgithub.PRInfo, token, botLogin string) {
+	if h.disp == nil || client == nil || info == nil || strings.TrimSpace(token) == "" {
+		return
+	}
+	replies, err := mgithub.ListActionableReplies(ctx, client, info, botLogin)
+	if err != nil {
+		h.log.Warn("host: thread reply scan failed",
+			"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA),
+			"reason", "list_failed", "error", config.RedactString(err.Error()))
+		return
+	}
+	timeout := repo.ReviewTimeout
+	if timeout <= 0 {
+		timeout = 15 * time.Minute
+	}
+	ref := fmt.Sprintf("%s/%s#%d", info.Owner, info.Repo, info.Number)
+	now := time.Now()
+	if h.now != nil {
+		now = h.now()
+	}
+	for _, reply := range replies {
+		if !ReplyRetryReady(ReplyRetryKey(ref, reply.CommentID), now) {
+			h.log.Debug("host: thread reply cooling down",
+				"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA),
+				"comment_id", reply.CommentID, "reason", "retry_deferred")
+			continue
+		}
+		opts := repo.Review
+		body := reply
+		job := Job{
+			Key:            prKey{Owner: info.Owner, Repo: info.Repo, Number: info.Number, CommentID: reply.CommentID},
+			Ref:            ref,
+			Token:          token,
+			Timeout:        timeout,
+			StalledTimeout: opts.StalledTimeout,
+			Review:         &opts,
+			HeadSHA:        info.HeadSHA,
+			Kind:           JobKindThreadReply,
+			Reply: &ThreadReply{
+				CommentID:         body.CommentID,
+				Body:              body.Body,
+				UserLogin:         body.UserLogin,
+				AuthorAssociation: body.AuthorAssociation,
+				InReplyTo:         body.InReplyTo,
+				Kind:              body.Kind,
+				HostRetry:         true,
+			},
+		}
+		result := h.disp.Submit(job)
+		reason, warn, skip := replyDispatchSkip(result)
+		if skip {
+			attrs := []any{
+				"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA),
+				"comment_id", reply.CommentID, "reason", reason, "submit", result.String(),
+			}
+			if warn {
+				h.log.Warn("host: thread reply not queued", attrs...)
+			} else {
+				h.log.Debug("host: thread reply not queued", attrs...)
+			}
+			continue
+		}
+		h.log.Info("host: thread reply queued",
+			"repo", repo.Slug, "pr", info.Number, "head_sha", ShortSHA(info.HeadSHA),
+			"comment_id", reply.CommentID)
+	}
+}
+
+// replyDispatchSkip reports why a thread reply was not queued. Already in flight is not a drop.
+func replyDispatchSkip(result SubmitResult) (reason string, warn, skip bool) {
+	switch result {
+	case SubmitQueued:
+		return "", false, false
+	case SubmitCoalesced, SubmitDuplicate:
+		return "already_inflight", false, true
+	case SubmitFull:
+		return "queue_full", true, true
+	case SubmitClosed:
+		return "dispatcher_closed", true, true
+	default:
+		return "dispatch_rejected", true, true
+	}
+}
+
+func (h *HostRunner) syncConversationResolution(ctx stdctx.Context, client mgithub.Client, repo HostRepoConfig, info *mgithub.PRInfo, now time.Time) {
 	res, err := mgithub.SyncSummaryConversationResolved(ctx, client, info, repo.Review.Approval, now)
 	attrs := []any{"repo", repo.Slug, "pr", info.Number, "head_sha", info.HeadSHA, "reason", res.Reason, "resolved", res.Resolved, "reopened", res.Reopened, "entries", res.Entries}
 	if res.Approved {
@@ -1074,6 +1302,9 @@ func (h *HostRunner) claimReady(ctx stdctx.Context, snap hostRunnerSnapshot, rep
 				availableAt := now
 				if status == "failed" {
 					availableAt = now.Add(hostFailedRetryDelay(attempts))
+					if !hostReviewRetries(runErr) {
+						availableAt = hostNoRetryAt
+					}
 				}
 				h.log.Info("review lifecycle", "phase", "completed", "ref", ref, "session_id", claim.Job.SessionID, "job_id", jobID, "attempt_id", attemptID, "attempt", attempts, "head_sha", ShortSHA(claim.Job.HeadSHA), "status", status, "duration_ms", now.Sub(jobStart).Milliseconds(), "err", msg)
 				if err := h.store.CompleteHostJob(cctx, store.HostJobCompleteInput{JobID: jobID, AttemptID: attemptID, Status: status, Error: msg, Now: now, AvailableAt: availableAt}); err != nil {
@@ -1165,6 +1396,12 @@ func hostJobLeaseDuration(timeout time.Duration) time.Duration {
 	return defaultHostJobLeaseDuration
 }
 
+// hostReviewRetries reports whether a failed review should be tried again. A request over the model window will not shrink on its own.
+func hostReviewRetries(err error) bool {
+	var ce *clierr.CLIError
+	return !errors.As(err, &ce) || ce.Code != "provider.request_too_large"
+}
+
 func hostFailedRetryDelay(attempts int) time.Duration {
 	if attempts < 1 {
 		attempts = 1
@@ -1182,7 +1419,7 @@ func hostFailedRetryDelay(attempts int) time.Duration {
 
 func RunHost(ctx stdctx.Context, pool *Pool, runner *HostRunner) error {
 	drain := func() error {
-		syncDone := runner.waitThreadResolutionSync(runHostDrainGrace)
+		syncDone := runner.waitThreadResolutionSync(threadResolutionSyncTimeout)
 		if pool != nil {
 			pool.Drain()
 		}
@@ -1231,6 +1468,7 @@ func (h *HostRunner) waitThreadResolutionSync(timeout time.Duration) bool {
 	case <-done:
 		return true
 	case <-deadline.C:
+		h.cancelThreadSyncs()
 		return false
 	}
 }

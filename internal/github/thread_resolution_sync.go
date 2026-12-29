@@ -22,7 +22,7 @@ type ThreadResolutionSyncResult struct {
 }
 
 // LedgerFullyResolved reports whether the ledger has at least one entry and every
-// entry is resolved (no open or reopened findings) — i.e. clean by resolution.
+// entry is resolved (no open, reopened, or deferred findings).
 func LedgerFullyResolved(entries []LedgerEntry) bool {
 	if len(entries) == 0 {
 		return false
@@ -35,10 +35,28 @@ func LedgerFullyResolved(entries []LedgerEntry) bool {
 	return true
 }
 
+// LedgerClearForApproval reports whether nothing open remains. Accepted deferrals
+// and irrelevant off-diff noise do not block. An empty ledger is not clear.
+func LedgerClearForApproval(entries []LedgerEntry) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	for _, e := range entries {
+		if ledgerBlocksApproval(e.Status) {
+			return false
+		}
+	}
+	return true
+}
+
 func SyncSummaryConversationResolved(ctx stdctx.Context, client Client, info *PRInfo, policy config.ApprovalPolicy, now time.Time) (ThreadResolutionSyncResult, error) {
-	targetID, body, err := lowestMarkedComment(ctx, client, info)
+	login, err := currentLogin(ctx, client)
 	if err != nil {
-		return ThreadResolutionSyncResult{Reason: "summary_fetch_failed"}, err
+		return ThreadResolutionSyncResult{Reason: "summary_fetch_failed"}, mapWriteError("github.thread_resolution_sync_failed", "resolving comment author", err)
+	}
+	targetID, _, body, err := lowestMarkedComment(ctx, client, info, login)
+	if err != nil {
+		return ThreadResolutionSyncResult{Reason: "summary_fetch_failed"}, mapWriteError("github.thread_resolution_sync_failed", "listing issue comments", err)
 	}
 	if targetID == 0 || strings.TrimSpace(body) == "" {
 		return ThreadResolutionSyncResult{Reason: "no_summary"}, nil
@@ -78,12 +96,10 @@ func SyncSummaryConversationResolved(ctx stdctx.Context, client Client, info *PR
 	}
 	result.Action = UpsertEdited
 	result.Reason = updateReason
-	// Approve-on-resolution: the ledger is now clean by resolution. Approve only when
-	// the current head IS the published head (non-empty and equal),
-	// so we never approve a commit we did not review; ApproveResolvedLedger applies the
-	// policy + trusted-author + already-approved guards and degrades silently on reject.
-	if reviewedHead := parsePublishedCommit(body); LedgerFullyResolved(next) && reviewedHead != "" && reviewedHead == info.HeadSHA {
-		result.Approved, result.ApproveReason = ApproveResolvedLedger(ctx, client, info, policy, summaryCommentURL(info, targetID, ""))
+	// Approve only the published head. A wait on CI is written onto the summary
+	// so the host poll can approve once checks are green.
+	if LedgerClearForApproval(next) {
+		result.Approved, result.ApproveReason = approveClearedPublishedHead(ctx, client, info, policy, targetID, nextBody)
 	}
 	return result, nil
 }
@@ -101,11 +117,15 @@ func SyncLedgerConversationResolved(prior []LedgerEntry, resolved map[string]boo
 	for i := range out {
 		e := &out[i]
 		if resolved[e.FP] {
+			if e.Status == statusDeferred || e.Status == statusIrrelevant {
+				continue
+			}
 			if e.Status != statusResolved {
 				e.Status = statusResolved
 				e.ResSHA = e.OpenSHA
 				e.ResKind = resolutionConversation
 				e.ResAt = nowStr
+				e.Note = ""
 				delta.Resolved++
 			}
 			continue
@@ -122,21 +142,38 @@ func SyncLedgerConversationResolved(prior []LedgerEntry, resolved map[string]boo
 	return capLedger(out), delta
 }
 
-func lowestMarkedComment(ctx stdctx.Context, client Client, info *PRInfo) (int64, string, error) {
+// lowestMarkedComment returns the lowest-id summary comment written by login.
+// Upsert, authenticated fetch, thread sync, and approval retry all use it, so a
+// copied marker cannot seed prior state or become the comment a later review edits.
+func lowestMarkedComment(ctx stdctx.Context, client Client, info *PRInfo, login string) (int64, string, string, error) {
+	if strings.TrimSpace(login) == "" {
+		return 0, "", "", fmt.Errorf("github: empty authenticated login")
+	}
+	return scanMarkedComments(ctx, client, info, login)
+}
+
+// scanMarkedComments returns the lowest-id marker. An empty login matches any author
+// and is only for a token-less dry-run, which cannot post.
+func scanMarkedComments(ctx stdctx.Context, client Client, info *PRInfo, login string) (int64, string, string, error) {
 	opts := &gh.IssueListCommentsOptions{ListOptions: gh.ListOptions{PerPage: 100}}
 	lowestID := int64(0)
+	url := ""
 	body := ""
 	for page := 0; page < maxConvPages; page++ {
 		comments, resp, err := client.ListIssueComments(ctx, info.Owner, info.Repo, info.Number, opts)
 		if err != nil {
-			return 0, "", mapWriteError("github.thread_resolution_sync_failed", "listing issue comments", err)
+			return 0, "", "", err
 		}
 		for _, c := range comments {
+			if login != "" && !strings.EqualFold(c.GetUser().GetLogin(), login) {
+				continue
+			}
 			if !strings.Contains(c.GetBody(), ReviewMarker) {
 				continue
 			}
 			if id := c.GetID(); id > 0 && (lowestID == 0 || id < lowestID) {
 				lowestID = id
+				url = c.GetHTMLURL()
 				body = c.GetBody()
 			}
 		}
@@ -145,14 +182,18 @@ func lowestMarkedComment(ctx stdctx.Context, client Client, info *PRInfo) (int64
 		}
 		opts.Page = resp.NextPage
 	}
-	return lowestID, body, nil
+	return lowestID, url, body, nil
 }
 
 func replaceSummaryLedgerBody(body string, info *PRInfo, ledger []LedgerEntry, inlineURLs map[string]string) (string, bool) {
 	if !strings.Contains(body, ReviewMarker) || !strings.Contains(body, ledgerPrefix) {
 		return "", false
 	}
-	next, ok := replaceResultLine(body, ledgerResultLine(ledger, info.ReviewCount, info.HeadSHA, reviewChangeSizeOf(info, nil)))
+	result := ledgerResultLine(ledger, info.ReviewCount, info.HeadSHA, reviewChangeSizeOf(info, nil))
+	if strings.Contains(body, incompleteReviewPrefix) && !hasOpenLedgerEntry(ledger) {
+		result = incompleteResultBadge
+	}
+	next, ok := replaceResultLine(body, result)
 	if !ok {
 		return "", false
 	}
@@ -203,7 +244,7 @@ func renderLedgerTables(info *PRInfo, ledger []LedgerEntry, inlineURLs map[strin
 }
 
 func ledgerTablesStart(body string) int {
-	return earliestIndex(body, 0, []string{"**⚠️ Open (", "**✅ Resolved ("})
+	return earliestIndex(body, 0, []string{"**⚠️ Open (", "**⏸️ Deferred (", "**✅ Resolved ("})
 }
 
 func ledgerTablesEnd(body string, start int) int {

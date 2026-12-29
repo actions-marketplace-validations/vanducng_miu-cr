@@ -9,6 +9,7 @@ import (
 
 	"github.com/vanducng/miu-cr/internal/engine"
 	"github.com/vanducng/miu-cr/internal/engine/diff"
+	"github.com/vanducng/miu-cr/internal/mdtext"
 )
 
 // severityOrder ranks severities high→low for a stable histogram.
@@ -284,9 +285,11 @@ type SummaryOptions struct {
 	// FilterMode is the inline-eligibility filter used for posting; the ledger
 	// Open table marks a finding (off-diff) when it falls outside this set (so it
 	// could not be carried as an inline comment). Empty = diff_context.
-	FilterMode    FilterMode
-	ReviewID      string
-	Walkthrough   string
+	FilterMode  FilterMode
+	ReviewID    string
+	Walkthrough string
+	// FollowUp marks a walkthrough that covers only the changes since the last review.
+	FollowUp      bool
 	FileSummaries map[string]string
 	Diagram       string
 	// Version is the miucr release tag appended to the footer "Posted by" line
@@ -326,9 +329,11 @@ func renderApprovalBlocker(b *strings.Builder, reason string) {
 	case approveReasonMergeConflict:
 		b.WriteString("> **Approval:** Resolve the merge conflicts, then update the pull request.\n\n")
 	case approveReasonChecksNotGreen:
-		b.WriteString("> **Approval:** Waiting for CI checks to finish successfully. Fix any failures, then update the pull request.\n\n")
+		b.WriteString(approvalReasonToken(reason) + "\n")
+		b.WriteString(approvalChecksPrefix + " Approval follows once they do.\n\n")
 	case approveReasonReadinessUnverified:
-		b.WriteString("> **Approval:** GitHub readiness could not be verified. Check mergeability and CI, then rerun the review.\n\n")
+		b.WriteString(approvalReasonToken(reason) + "\n")
+		b.WriteString(approvalReadinessPrefix + " Approval retries once mergeability and CI are available.\n\n")
 	}
 }
 
@@ -352,6 +357,7 @@ func RenderSummaryFull(info *PRInfo, findings []engine.Finding, stats map[string
 	}
 
 	p := presentationFor(opts.Format)
+	missedFiles, _ := incompleteFiles(stats)
 
 	// Keep the H2 small; severity chips ride the compact Result line below, not the header.
 	if p.Heading {
@@ -366,10 +372,17 @@ func RenderSummaryFull(info *PRInfo, findings []engine.Finding, stats map[string
 		if !p.ResultBadges {
 			result = ledgerResultPlain(opts.Ledger)
 		}
+		if missedFiles > 0 && !hasOpenLedgerEntry(opts.Ledger) {
+			result = incompleteResultPlain
+			if p.ResultBadges {
+				result = incompleteResultBadge
+			}
+		}
 		fmt.Fprintf(&b, "**Result:** %s\n\n", result)
+		renderIncompleteReview(&b, stats, opts.ApprovalReason)
 		renderApprovalBlocker(&b, opts.ApprovalReason)
 		if p.Walkthrough && !opts.SuppressWalkthrough {
-			renderWalkthrough(&b, opts.Walkthrough)
+			renderWalkthrough(&b, opts.Walkthrough, opts.FollowUp)
 		}
 		renderLedger(&b, info, opts.Ledger, opts.InlineURLs, offDiffSet(findings, opts.Diffs, opts.FilterMode))
 	} else {
@@ -386,14 +399,21 @@ func RenderSummaryFull(info *PRInfo, findings []engine.Finding, stats map[string
 		} else {
 			lead = fmt.Sprintf("%d finding%s", len(findings), plural(len(findings)))
 		}
+		if missedFiles > 0 && len(findings) == 0 {
+			lead = incompleteResultPlain
+			if p.ResultBadges {
+				lead = incompleteResultBadge
+			}
+		}
 		fmt.Fprintf(&b, "**Result:** %s\n\n", lead)
+		renderIncompleteReview(&b, stats, opts.ApprovalReason)
 		renderApprovalBlocker(&b, opts.ApprovalReason)
 		if posted := len(findings) - omittedInline; posted > 0 {
 			b.WriteString(fmt.Sprintf("→ Review the %d inline comment%s below.", posted, plural(posted)))
 			b.WriteString("\n\n")
 		}
 		if p.Walkthrough && !opts.SuppressWalkthrough {
-			renderWalkthrough(&b, opts.Walkthrough)
+			renderWalkthrough(&b, opts.Walkthrough, opts.FollowUp)
 		}
 	}
 	if p.Diagram {
@@ -478,7 +498,7 @@ func renderReviewReference(b *strings.Builder, info *PRInfo, stats map[string]an
 	if adds > 0 || dels > 0 {
 		fmt.Fprintf(b, "- %s · estimated review size\n", effortBadge(effortSize(files, adds+dels)))
 	}
-	lvl := truncationLevel(stats)
+	lvl := contextLevel(stats)
 	fmt.Fprintf(b, "- %s · %s\n", contextBadge(lvl), contextNote(lvl))
 	b.WriteString("\n</details>\n")
 }
@@ -524,6 +544,8 @@ func contextNote(level string) string {
 	switch level {
 	case "full":
 		return "the model saw the complete diff"
+	case contextLevelPartial:
+		return "a review pass failed, so some files did not get a complete review"
 	case "hunks_only", "hunks":
 		return "the model saw changed diff hunks; expanded surrounding code was dropped to fit context"
 	case "filenames_only":
@@ -580,10 +602,10 @@ func renderOverflow(b *strings.Builder, info *PRInfo, omitted []engine.Finding, 
 		}
 		// Neutralize the chars that could break the `code-span` or the [link text](url)
 		// AND collapse whitespace so a newline can't terminate the row (mdPathLabel).
-		file := mdPathLabel(f.File)
-		loc := fmt.Sprintf("`%s:%d`", file, f.Line)
+		file := capPathLabel(f.File, lineSuffix(f.Line))
+		loc := "`" + file + "`"
 		if url := blobURL(info, f.File, f.Line, f.EndLine); url != "" {
-			loc = fmt.Sprintf("[`%s:%d`](%s)", file, f.Line, url)
+			loc = fmt.Sprintf("[`%s`](%s)", file, url)
 		}
 		cat := ""
 		if c := mdInline(f.Category); c != "" {
@@ -705,10 +727,10 @@ func RenderErrorNotice(info *PRInfo, notice ErrorNotice, version string) string 
 	if code := mdInline(notice.Code); code != "" {
 		b.WriteString(">\n> Code: " + code + "\n")
 	}
-	if m := mdInline(notice.Message); m != "" {
+	if m := mdInline(stripRequestURLs(notice.Message)); m != "" {
 		b.WriteString(">\n> " + m + "\n")
 	}
-	if h := mdInline(notice.Hint); h != "" {
+	if h := mdInline(stripRequestURLs(notice.Hint)); h != "" {
 		b.WriteString(">\n> Hint: " + h + "\n")
 	}
 	b.WriteString("\n")
@@ -723,6 +745,13 @@ func RenderErrorNotice(info *PRInfo, notice ErrorNotice, version string) string 
 	return b.String()
 }
 
+// stripRequestURLs drops absolute request URLs before an error is posted on a pull request.
+var requestURLRe = regexp.MustCompile(`https?://[^\s"'<>]+`)
+
+func stripRequestURLs(s string) string {
+	return requestURLRe.ReplaceAllString(s, "[redacted]")
+}
+
 func errorNoticeLevel(level string) string {
 	switch strings.ToUpper(strings.TrimSpace(level)) {
 	case "CAUTION", "ERROR":
@@ -732,36 +761,9 @@ func errorNoticeLevel(level string) string {
 	}
 }
 
-func mdInline(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	return strings.NewReplacer(
-		"<", "&lt;", ">", "&gt;", "`", "\\`", "[", "\\[", "]", "\\]", "*", "\\*", "_", "\\_", "|", "\\|", "#", "\\#",
-	).Replace(s)
-}
+func mdInline(s string) string { return mdtext.Inline(s) }
 
-// mdProse neutralizes the structural breakout vectors in untrusted model prose (a
-// finding's rationale, a walkthrough) while keeping it readable and scannable:
-//   - HTML/comment vectors (< >, so </details>, the <!-- miucr:fp --> sentinel, and
-//     <script> can't break out) are escaped.
-//   - Runs of 3+ backticks (``` fences) are DEFUSED backtick-by-backtick so they
-//     can't open a code block that swallows a suggestion/patch fence or the tables
-//     rendered after the prose.
-//   - Single/double backticks are PRESERVED so the model's `inline code` (columns,
-//     tables, functions, paths) renders as monospace instead of literal backticks.
-//
-// A stray unbalanced inline backtick cannot leak into a trailing patch fence: the
-// fence sits on its own line after a blank line (a CommonMark paragraph boundary),
-// where an unclosed inline span ends and renders as a literal backtick. Whitespace
-// and brackets/links are left intact. GitHub renders &lt;/&gt; back to </>.
-func mdProse(s string) string {
-	s = strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(s)
-	return fenceRe.ReplaceAllStringFunc(s, func(run string) string {
-		return strings.Repeat("\\`", len(run))
-	})
-}
-
-// fenceRe matches a run of 3+ backticks (a fenced code-block delimiter).
-var fenceRe = regexp.MustCompile("`{3,}")
+func mdProse(s string) string { return mdtext.Prose(s) }
 
 func known(sev string) bool {
 	for _, s := range severityOrder {
